@@ -19,12 +19,13 @@ App_Stats :: struct {
 }
 
 Renderer_Stats :: struct {
-	quads:                i32,
+	faces:                i32,
 	chunk_meshes:         i32,
 	drawn_chunk_meshes:   i32,
 	freeable_items:       i32,
 	uploaded_meshes:      i32,
 	chunks_mem_allocated: f32 `mem:"MiB"`,
+	draw_calls:           i32,
 }
 
 Chunk_Mesher_Stats :: struct {}

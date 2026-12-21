@@ -18,10 +18,6 @@ import w "../world"
 
 mesh_chunk :: proc(c: ^w.Chunk, neighbors: [w.Neighbor_Dir]^w.Chunk, md: ^Mesh_Data) {
 	missing_if_full := bit_set[w.Neighbor_Dir]{}
-	// solid_if_missing := bit_set[w.Neighbor_Dir]{.Down}
-	// if w.chunk_is_full(c) {
-	// 	solid_if_missing += {.Left, .Right, .Forward, .Backward}
-	// }
 
 	for z in 0 ..< w.CHUNK_SIZE do for y in 0 ..< w.CHUNK_SIZE {
 		// for y in 0 ..< w.CHUNK_SIZE {
@@ -112,7 +108,7 @@ emit_faces :: #force_inline proc(
 
 @(private = "file")
 add_face :: #force_inline proc(md: ^Mesh_Data, pos: u.Vec3i, fd: u.Direction, type: u8) {
-	append(&md.quads, packed_quad_make(pos, fd, 1, u32(type)))
+	append(&md.faces, face_make(pos, fd, type))
 }
 
 Meshed_Chunk :: struct {
@@ -183,7 +179,7 @@ mesh_chunks :: proc(
 			if chunk == nil do continue
 
 			mesh_chunk(chunk, w.world_neighbors_of(data.world, ct.chunk_pos), &data.md[i])
-			ct.valid = len(data.md[i].quads) != 0
+			ct.valid = len(data.md[i].faces) != 0
 		}
 	}
 

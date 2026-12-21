@@ -357,7 +357,7 @@ app_frame :: proc(dt: f32) -> bool {
 			break renderer
 		}
 
-		gpu.cmd_set_raster_state(f.cmd_buf, {cull_mode = .Cull_CCW, topology = .Triangle_Strip})
+		gpu.cmd_set_raster_state(f.cmd_buf, {cull_mode = .Cull_CW, topology = .Triangle_Strip})
 		gpu.cmd_set_shaders(f.cmd_buf, s.gpu_shaders[.Vertex], s.gpu_shaders[.Fragment])
 		r.renderer_draw(
 			&ga.renderer,

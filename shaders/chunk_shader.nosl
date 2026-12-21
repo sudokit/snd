@@ -1,14 +1,7 @@
 COLOR :: #inout(f32x4, 0)
 
-// Tiny_Triangle :: struct {
-// 	pos_face:   u32,
-// 	dimensions: u32,
-// 	palette_idx: u32,
-// 	extra:      u32,
-// }
-
 Data :: struct {
-	tris: [^]u32,
+	faces: [^]u32,
 	vp: f32x4x4,
 	chunk_pos: f32x3,
 	palette: [^]f32x3,
@@ -19,14 +12,14 @@ VS_Out :: struct {
 	color: f32x4 | COLOR,
 }
 
-decode_triangle :: proc(triangle: u32) -> (pos: f32x3, face: u32, palette_idx: u32) {
-	pos.x = f32(triangle & 63)
-	pos.y = f32((triangle >> 6) & 63)
-	pos.z = f32((triangle >> 12) & 63)
+decode_face :: proc(q_face: u32) -> (pos: f32x3, face: u32, palette_idx: u32) {
+	pos.x = f32(q_face & 63)
+	pos.y = f32((q_face >> 6) & 63)
+	pos.z = f32((q_face >> 12) & 63)
 
-	face = (triangle >> 18) & 7
+	face = (q_face >> 18) & 7
 
-	palette_idx = (triangle >> 21) & 15
+	palette_idx = (q_face >> 21) & 15
 
 	return
 }
@@ -68,9 +61,9 @@ get_face_axes :: proc(face: u32) -> (
 
 vert :: proc "vertex" (vid: u32 | SV_Vertex, inst: u32 | SV_Instance, data: ^Data | SV_Data) -> (out: VS_Out) {
 // One packed face per instance.
-    tri := data.tris[inst]
+    i_face := data.faces[inst]
 
-    voxel_pos, face, palette_idx := decode_triangle(tri)
+    voxel_pos, face, palette_idx := decode_face(i_face )
 
     // Get face geometry.
     origin, axis_u, axis_v := get_face_axes(face)

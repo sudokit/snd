@@ -10,7 +10,7 @@ Vec3 :: [3]f32
 Vec3i :: [3]i32
 Vec3u :: [3]u32
 
-Direction :: enum (u32) {
+Direction :: enum (u8) {
 	PosX,
 	NegX,
 	PosY,

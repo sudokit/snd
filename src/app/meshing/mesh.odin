@@ -3,48 +3,33 @@ package meshing
 import u "../../utils"
 
 // TODO: more efficent quad rendering
+/*
+6*3 bits for x, y, z
+3 bits for face dir
+4 bits for palette idx
+7 bits for extra
+*/
+Face :: distinct i32
 
-Packed_Quad :: struct #align (16) {
-	pos_face:    u32,
-	dimensions:  u32,
-	palette_idx: u32,
-	extra:       u32,
-}
-#assert(size_of(Packed_Quad) == 16)
-#assert(offset_of(Packed_Quad, pos_face) == 0)
-#assert(offset_of(Packed_Quad, dimensions) == 4)
-#assert(offset_of(Packed_Quad, palette_idx) == 8)
-#assert(offset_of(Packed_Quad, extra) == 12)
-
-packed_quad_make :: #force_inline proc(
-	pos: u.Vec3i,
-	face: u.Direction,
-	size: u.Vec2u,
-	palette_idx: u32,
-) -> (
-	pq: Packed_Quad,
-) {
-	pq.pos_face =
+face_make :: #force_inline proc(pos: u.Vec3i, face: u.Direction, palette_idx: u8) -> Face {
+	return Face(
 		(u32(pos.x) & 63) |
 		((u32(pos.y) & 63) << 6) |
 		((u32(pos.z) & 63) << 12) |
-		(u32(face) << 18)
-
-	pq.dimensions = ((size.x - 1) & 63) | (((size.y - 1) & 63) << 6)
-	pq.palette_idx = palette_idx
-	pq.extra = 0
-	return
+		((u32(face) & 7) << 18) |
+		((u32(palette_idx) & 15) << 21),
+	)
 }
 
 Mesh_Data :: struct {
-	quads: [dynamic]Packed_Quad,
+	faces: [dynamic]Face,
 }
 
 mesh_data_new :: proc() -> (m: Mesh_Data) {
-	m.quads = make([dynamic]Packed_Quad)
+	m.faces = make([dynamic]Face)
 	return
 }
 
 mesh_data_destroy :: proc(m: Mesh_Data) {
-	delete(m.quads)
+	delete(m.faces)
 }

@@ -12,8 +12,8 @@ import s "../stats"
 import w "../world"
 
 Chunk_Mesh :: struct {
-	quads:                gpu.slice_t(m.Packed_Quad),
-	quads_used, quad_cap: u32,
+	faces:                gpu.slice_t(m.Face),
+	faces_used, face_cap: u32,
 	built_revision:       u32,
 	pos:                  u.Vec3i,
 }
@@ -27,7 +27,7 @@ Chunk_Mesh_Upload :: struct {
 
 Freeable_Item :: struct #all_or_none {
 	mem:       gpu.gpuptr,
-	quad_cap:  u32,
+	face_cap:  u32,
 	frame_idx: u64,
 }
 
@@ -49,7 +49,7 @@ renderer_new :: proc(frame_sem: ^gpu.Semaphore) -> (r: Renderer) {
 
 renderer_destroy :: proc(r: ^Renderer) {
 	for _, &cm in r.meshes {
-		gpu.mem_free(cm.quads)
+		gpu.mem_free(cm.faces)
 	}
 	delete(r.meshes)
 	delete(r.uploads)
@@ -103,8 +103,9 @@ renderer_draw :: proc(
 	palette: gpu.slice_t(u.Vec3),
 ) {
 	r.stats.drawn_chunk_meshes = 0
+	r.stats.draw_calls = 0
 	Data :: struct {
-		quads:   rawptr,
+		faces:   rawptr,
 		vp:      [16]f32,
 		pos:     u.Vec3,
 		palette: rawptr,
@@ -112,7 +113,7 @@ renderer_draw :: proc(
 	vp := u.camera_get_view_proj(cam)
 	for coord, cm in r.meshes {
 		chunk := w.world_get_chunk_ptr(world, coord)
-		if chunk == nil || cm.quads_used == 0 do continue
+		if chunk == nil || cm.faces_used == 0 do continue
 		start := time.tick_now()
 		is_visible := u.frustum_intersects(cam.frustum, chunk.aabb)
 		if !is_visible do continue
@@ -120,12 +121,13 @@ renderer_draw :: proc(
 		data.cpu^ = {
 			vp      = ln.matrix_flatten(vp),
 			pos     = cast(u.Vec3)w.chunk_to_world(coord),
-			quads   = cm.quads.ptr,
+			faces   = cm.faces.ptr,
 			palette = palette.ptr,
 		}
 
-		gpu._cmd_draw(cmd_buf, data, {}, 4, cm.quads_used)
+		gpu._cmd_draw(cmd_buf, data, {}, 4, cm.faces_used)
 		r.stats.drawn_chunk_meshes += 1
+		r.stats.draw_calls += 1
 	}
 }
 
@@ -140,8 +142,7 @@ renderer_free_list :: proc(r: ^Renderer, force := false) {
 	#reverse for &item, i in r.free_list {
 		if gpu.semaphore_get_value(r.frame_sem^) >= item.frame_idx || force {
 			gpu.mem_free_raw(item.mem)
-			// r.stats.quads -= i32(item.quads_used)
-			r.stats.chunks_mem_allocated -= f32(item.quad_cap * size_of(m.Packed_Quad))
+			r.stats.chunks_mem_allocated -= f32(item.face_cap * size_of(m.Face))
 			unordered_remove(&r.free_list, i)
 		}
 	}
@@ -155,15 +156,15 @@ apply_mesh_upload :: proc(
 	cmd: gpu.Command_Buffer,
 	up: ^Chunk_Mesh_Upload,
 ) {
-	num_quads := u32(len(up.md.quads))
+	num_faces := u32(len(up.md.faces))
 	cm, exists := &r.meshes[up.coord]
 
 	// --- Case 1: completely empty mesh → remove entry ---
-	if num_quads == 0 {
+	if num_faces == 0 {
 		if exists {
-			queue_free(r, cm.quads.gpu, cm.quad_cap, up.frame_idx)
-			r.stats.quads -= i32(cm.quads_used)
-			if cm.quad_cap > 0 do r.stats.chunk_meshes -= 1
+			queue_free(r, cm.faces.gpu, cm.face_cap, up.frame_idx)
+			r.stats.faces -= i32(cm.faces_used)
+			if cm.face_cap > 0 do r.stats.chunk_meshes -= 1
 			delete_key(&r.meshes, up.coord)
 		}
 		return
@@ -177,32 +178,32 @@ apply_mesh_upload :: proc(
 	}
 
 	// --- Case 3: size change → free old buffer ---
-	grow := num_quads > cm.quad_cap
-	shrink := cm.quad_cap > 64 && num_quads < cm.quad_cap / 4
+	grow := num_faces > cm.face_cap
+	shrink := cm.face_cap > 64 && num_faces < cm.face_cap / 4
 
-	if cm.quad_cap > 0 && (grow || shrink) {
-		queue_free(r, cm.quads.gpu, cm.quad_cap, up.frame_idx)
+	if cm.face_cap > 0 && (grow || shrink) {
+		queue_free(r, cm.faces.gpu, cm.face_cap, up.frame_idx)
 	}
 
-	if grow || shrink || cm.quad_cap == 0 {
-		cm.quad_cap = grow ? max(num_quads, cm.quad_cap * 2, 64) : max(num_quads * 2, 64)
-		cm.quads = gpu.mem_alloc(m.Packed_Quad, int(cm.quad_cap), .GPU)
-		r.stats.chunks_mem_allocated += f32(cm.quad_cap * size_of(m.Packed_Quad))
+	if grow || shrink || cm.face_cap == 0 {
+		cm.face_cap = grow ? max(num_faces, cm.face_cap * 2, 64) : max(num_faces * 2, 64)
+		cm.faces = gpu.mem_alloc(m.Face, int(cm.face_cap), .GPU)
+		r.stats.chunks_mem_allocated += f32(cm.face_cap * size_of(m.Face))
 	}
 
 	// --- Always update bookkeeping and copy ---
-	r.stats.quads += i32(num_quads) - i32(cm.quads_used)
-	cm.quads_used = num_quads
+	r.stats.faces += i32(num_faces) - i32(cm.faces_used)
+	cm.faces_used = num_faces
 	cm.built_revision = up.meshed_revision
 	cm.pos = up.coord
 
-	qs := gpu.arena_alloc(arena, m.Packed_Quad, int(num_quads))
-	copy(qs.cpu, up.md.quads[:])
+	qs := gpu.arena_alloc(arena, m.Face, int(num_faces))
+	copy(qs.cpu, up.md.faces[:])
 	gpu.cmd_mem_copy_raw(
 		cmd,
-		gpu.subslice(cm.quads, 0, int(num_quads)),
+		gpu.subslice(cm.faces, 0, int(num_faces)),
 		qs.gpu,
-		size_of(m.Packed_Quad) * int(num_quads),
+		size_of(m.Face) * int(num_faces),
 	)
 
 	r.stats.uploaded_meshes += 1
@@ -222,5 +223,5 @@ should_upload :: proc(r: ^Renderer, coord: u.Vec3i, revision: u32, md: ^m.Mesh_D
 @(private = "file")
 queue_free :: proc(r: ^Renderer, mem: gpu.gpuptr, cap: u32, frame_idx: u64) {
 	if cap == 0 do return
-	append(&r.free_list, Freeable_Item{mem = mem, quad_cap = cap, frame_idx = frame_idx})
+	append(&r.free_list, Freeable_Item{mem = mem, face_cap = cap, frame_idx = frame_idx})
 }
