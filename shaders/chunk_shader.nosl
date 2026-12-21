@@ -1,14 +1,14 @@
 COLOR :: #inout(f32x4, 0)
 
-Packed_Quad :: struct {
-	pos_face:   u32,
-	dimensions: u32,
-	palette_idx: u32,
-	extra:      u32,
-}
+// Tiny_Triangle :: struct {
+// 	pos_face:   u32,
+// 	dimensions: u32,
+// 	palette_idx: u32,
+// 	extra:      u32,
+// }
 
 Data :: struct {
-	quads: [^]Packed_Quad,
+	tris: [^]u32,
 	vp: f32x4x4,
 	chunk_pos: f32x3,
 	palette: [^]f32x3,
@@ -19,84 +19,85 @@ VS_Out :: struct {
 	color: f32x4 | COLOR,
 }
 
-decode_quad :: proc(pq: Packed_Quad) -> (pos: [3]u32, face: u32, size: [2]u32, palette_idx: u8) {
-	pos.x = pq.pos_face & 63
-	pos.y = (pq.pos_face >> 6) & 63
-	pos.z = (pq.pos_face >> 12) & 63
+decode_triangle :: proc(triangle: u32) -> (pos: f32x3, face: u32, palette_idx: u32) {
+	pos.x = f32(triangle & 63)
+	pos.y = f32((triangle >> 6) & 63)
+	pos.z = f32((triangle >> 12) & 63)
 
-	face = (pq.pos_face >> 18) & 7
-	size.x = (pq.dimensions & 63) + 1
-	size.y = ((pq.dimensions >> 6) & 63) + 1
-	
-	palette_idx = u8(pq.palette_idx & 0xF)
+	face = (triangle >> 18) & 7
+
+	palette_idx = (triangle >> 21) & 15
 
 	return
 }
 
-get_local_pos :: proc(vid: u32, origin: f32x3, axisU: f32x3, axisV: f32x3, dimensions: f32x2) -> f32x3 {
-	u := f32(vid & 1)
-	v := f32((vid >> 1) & 1)
+get_face_axes :: proc(face: u32) -> (
+    origin: f32x3,
+    axis_u: f32x3,
+    axis_v: f32x3,
+) {
+    switch face {
+    case 0: // +X
+        origin = {1, 0, 0}
+        axis_u = {0, 1, 0}
+        axis_v = {0, 0, 1}
+    case 1: // -X
+        origin = {0, 0, 0}
+        axis_u = {0, 0, 1}
+        axis_v = {0, 1, 0}
+    case 2: // +Y
+        origin = {0, 1, 0}
+        axis_u = {0, 0, 1}
+        axis_v = {1, 0, 0}
+    case 3: // -Y
+        origin = {0, 0, 0}
+        axis_u = {1, 0, 0}
+        axis_v = {0, 0, 1}
+    case 4: // +Z
+        origin = {0, 0, 1}
+        axis_u = {1, 0, 0}
+        axis_v = {0, 1, 0}
+    case 5: // -Z
+        origin = {0, 0, 0}
+        axis_u = {0, 1, 0}
+        axis_v = {1, 0, 0}
+    }
 
-	offset := f32x2(u, v) * dimensions
-
-	return origin + axisU * offset.x + axisV * offset.y
-}
-
-get_au_av_normal :: proc(face: u32) -> (axisU: f32x3, axisV: f32x3, normal: f32x3) {
-	switch face {
-	case 0: // +X
-	    axisU = {0, 0, -1}
-	    axisV = {0, -1, 0}
-	    normal = {1, 0, 0}
-	case 1: // -X
-	    axisU = {0, 0, 1}
-	    axisV = {0, -1, 0}
-	    normal = {-1, 0, 0}
-	case 2: // +Y
-	    axisU = {1, 0, 0}
-	    axisV = {0, 0, 1}
-	    normal = {0, 1, 0}
-	case 3: // -Y
-	    axisU = {1, 0, 0}
-	    axisV = {0, 0, -1}
-	    normal = {0, -1, 0}
-	case 4: // +Z
-	    axisU = {1, 0, 0}
-	    axisV = {0, -1, 0}
-	    normal = {0, 0, 1}
-	case 5: // -Z
-	    axisU = {-1, 0, 0}
-	    axisV = {0, -1, 0}
-	    normal = {0, 0, -1}
-	}
-	return
+    return
 }
 
 vert :: proc "vertex" (vid: u32 | SV_Vertex, inst: u32 | SV_Instance, data: ^Data | SV_Data) -> (out: VS_Out) {
-	q := data.quads[inst]
-	pos, face, size, palette_idx := decode_quad(q)
-	axisU, axisV, normal := get_au_av_normal(face)
+// One packed face per instance.
+    tri := data.tris[inst]
 
-	origin := cast(f32x3)pos
-	origin += max(normal, 0)
-	origin += max(-axisU, 0) * f32(size.x)
-	origin += max(-axisV, 0) * f32(size.y)
+    voxel_pos, face, palette_idx := decode_triangle(tri)
 
-	local_pos := get_local_pos(vid, origin, axisU, axisV, cast(f32x2)size)
-	
-	world_pos := local_pos + data.chunk_pos
-	out.pos = data.vp * f32x4(world_pos, 1)
+    // Get face geometry.
+    origin, axis_u, axis_v := get_face_axes(face)
 
-	
-	// AO :: 0.3
-	// sun_dir := f32x3(0.5, 0.3, 0.6)
-	// color
-	col := data.palette[palette_idx]
-	// l := normalize(sun_dir)
-	// sun := f32x3(1.0, 0.8745, 0.1333)
-	// lighting := col * 0.3 * AO + sun * max(dot(normal, l), 0)
-	out.color = f32x4(col, 1)
-	return out
+    // Select one of four corners.
+    corner := vid & 3
+
+    corner_offset := origin
+
+    if (corner & 1) != 0 {
+        corner_offset += axis_u
+    }
+
+    if (corner & 2) != 0 {
+        corner_offset += axis_v
+    }
+
+    // Local -> world -> clip space.
+    world_pos := voxel_pos + corner_offset + data.chunk_pos
+
+    out.pos = data.vp * f32x4(world_pos, 1)
+
+    // Palette lookup.
+    color := data.palette[palette_idx]
+    out.color = f32x4(color, 1)
+
+    return out
 }
 
 frag :: proc "fragment" (input: VS_Out) -> (out: f32x4 | SV_Target) {
