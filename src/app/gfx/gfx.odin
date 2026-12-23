@@ -25,8 +25,8 @@ Gfx :: struct {
 	resize_needed: bool,
 }
 
-gfx_create :: proc(window: ^sdl.Window) -> (gfx: Gfx, err: Gfx_Error) {
-	if !gpu.init(ODIN_DEBUG, ODIN_DEBUG) do return {}, .Gpu_Init
+gfx_init :: proc(gfx: ^Gfx, window: ^sdl.Window) -> Gfx_Error {
+	if !gpu.init(ODIN_DEBUG, ODIN_DEBUG) do return .Gpu_Init
 	gpu.swapchain_create_from_sdl(window, FRAMES_IN_FLIGHT, present_mode = .Auto_No_VSync)
 
 	for &f in gfx.frame.frames {
@@ -35,10 +35,10 @@ gfx_create :: proc(window: ^sdl.Window) -> (gfx: Gfx, err: Gfx_Error) {
 	gfx.frame.next = 1
 	gfx.frame.semaphore = gpu.semaphore_create()
 
-	return gfx, .None
+	return .None
 }
 
-gfx_destroy :: proc(gfx: ^Gfx) {
+gfx_deinit :: proc(gfx: ^Gfx) {
 	for &f in gfx.frame.frames {
 		gpu.arena_destroy(&f.arena)
 	}

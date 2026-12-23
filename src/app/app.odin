@@ -74,8 +74,9 @@ app_init :: proc() -> bool {
 	thread.pool_init(&ga.thread_pool, context.allocator, os.get_processor_core_count() - 2)
 	thread.pool_start(&ga.thread_pool)
 
-	ga.world = w.world_new()
+	w.world_init(&ga.world)
 	g := w.worldgen_default(u32(time.read_cycle_counter()))
+	// g := w.worldgen_default(1337)
 	WORLD_SIZE :: 12
 	DEPTH :: 1
 	w.worldgen_area(
@@ -101,8 +102,7 @@ app_init :: proc() -> bool {
 		return false
 	}
 
-	gfx_error: gfx.Gfx_Error
-	if ga.graphics, gfx_error = gfx.gfx_create(ga.window); gfx_error != nil {
+	if gfx_error := gfx.gfx_init(&ga.graphics, ga.window); gfx_error != nil {
 		log.errorf("Failed to create a gfx context: %v", gfx_error)
 		return false
 	}
@@ -185,7 +185,7 @@ app_init :: proc() -> bool {
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, 0), true, .Sand)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {0, 1, 0}), true, .Sand)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {1, 0, 0}), true, .Sand)
-	ga.renderer = r.renderer_new(&ga.graphics.frame.semaphore)
+	r.renderer_init(&ga.renderer, ga.graphics.frame.semaphore)
 
 	ga.color_palette = w.upload_colors(&arena)
 
@@ -195,7 +195,7 @@ app_init :: proc() -> bool {
 }
 
 app_deinit :: proc() {
-	w.world_destroy(&ga.world)
+	w.world_deinit(&ga.world)
 	thread.pool_finish(&ga.thread_pool)
 	thread.pool_destroy(&ga.thread_pool)
 	m.chunk_mesher_deinit(&ga.chunk_mesher)
@@ -206,7 +206,7 @@ app_deinit :: proc() {
 	gpu.mem_free(ga.cube.vertices)
 	gpu.mem_free(ga.cube.indices)
 
-	r.renderer_destroy(&ga.renderer)
+	r.renderer_deinit(&ga.renderer)
 
 	ui.ui_deinit()
 	gpu.descriptor_pool_destroy(&ga.desc_pool)
@@ -214,7 +214,7 @@ app_deinit :: proc() {
 	gpu.mem_free(ga.color_palette)
 
 	gfx.shaders_deinit(&ga.shaders)
-	gfx.gfx_destroy(&ga.graphics)
+	gfx.gfx_deinit(&ga.graphics)
 	gfx.window_destroy(ga.window)
 	free(ga)
 	u.spall_thread_deinit()
@@ -241,8 +241,12 @@ app_frame :: proc(dt: f32) -> bool {
 	m.chunk_mesher_update(&ga.chunk_mesher, &ga.world, cast(u.Vec3i)ga.camera.pos)
 	meshed_chunks := m.chunk_mesher_drain(&ga.chunk_mesher, &ga.world)
 
-	r.renderer_update(&ga.renderer, meshed_chunks, ga.graphics.frame.next)
-	r.renderer_upload(&ga.renderer, &gfx.gfx_get_frame_data(&ga.graphics).arena)
+	r.renderer_update(&ga.renderer, meshed_chunks)
+	r.renderer_upload(
+		&ga.renderer,
+		&gfx.gfx_get_frame_data(&ga.graphics).arena,
+		ga.graphics.frame.next,
+	)
 	if ga.graphics.frame.next % 4 == 0 do r.renderer_remove_missing(&ga.renderer, &ga.world, ga.graphics.frame.next)
 
 	if ga.camera.mouse_locked {

@@ -20,7 +20,7 @@ Mesh_Job :: struct {
 	borders: [w.Chunk_Neighbor][w.CHUNK_SIZE]u32,
 }
 
-mesh_job_make :: proc(c: ^w.Chunk, n: [w.Chunk_Neighbor]^w.Chunk) -> ^Mesh_Job {
+mesh_job_new :: proc(c: ^w.Chunk, n: [w.Chunk_Neighbor]^w.Chunk) -> ^Mesh_Job {
 	// TODO: no need to loop if we dont have neighbors (more fine grained, idk if worth it)
 	job := new(Mesh_Job)
 	job.chunk = c^
@@ -323,7 +323,7 @@ add_face :: #force_inline proc(
 	type: u8 = 0,
 ) {
 	size := size
-	// match the shader's axis_u/axis_v for these directions
+	// match the shaders axis_u/axis_v for these directions
 	if fd == .NegX || fd == .PosY || fd == .NegZ {
 		size = {size.y, size.x}
 	}
@@ -384,6 +384,8 @@ chunk_mesher_deinit :: proc(cm: ^Chunk_Mesher($N)) {
 	delete(cm.tasks)
 }
 
+// TODO: make it more explicit which chunks to delete
+
 chunk_mesher_update :: proc(cm: ^Chunk_Mesher($N), world: ^w.World, pos: u.Vec3i) {
 	for coord, chunk in world.chunks {
 		if !w.chunk_is_dirty(chunk) || chunk.meshing do continue
@@ -394,7 +396,7 @@ chunk_mesher_update :: proc(cm: ^Chunk_Mesher($N), world: ^w.World, pos: u.Vec3i
 			chunk.meshed_revision = chunk.revision
 			continue
 		}
-		append(&cm.tasks, Task{job = mesh_job_make(chunk, neighbors), chunk = chunk})
+		append(&cm.tasks, Task{job = mesh_job_new(chunk, neighbors), chunk = chunk})
 	}
 
 	cam_pos := pos
@@ -457,8 +459,9 @@ meshing_worker :: proc(th: ^thread.Thread) {
 
 	td := (^Thread_Data)(th.data)
 	context.allocator = td.allocator
-	md := mesh_data_new()
-	defer mesh_data_destroy(md)
+	md: Mesh_Data
+	mesh_data_init(&md)
+	defer mesh_data_deinit(md)
 	start := time.now()
 	for job in chan.recv(td.to_mesh) {
 		mesh_data_clear(&md)

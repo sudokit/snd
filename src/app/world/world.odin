@@ -10,14 +10,14 @@ World :: struct {
 	stats:                s.World_Stats,
 }
 
-world_new :: proc() -> (w: World) {
+world_init :: proc(w: ^World) {
 	w.chunks = make(map[u.Vec3i]^Chunk)
 	w.min_chunk = max(i32)
 	w.max_chunk = min(i32)
 	return
 }
 
-world_destroy :: proc(w: ^World) {
+world_deinit :: proc(w: ^World) {
 	for _, c in w.chunks do free(c)
 	delete(w.chunks)
 	w.last_chunk = nil

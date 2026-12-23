@@ -29,7 +29,7 @@ Mesh_Data :: struct {
 	counts: [u.Direction]u32,
 }
 
-mesh_data_new :: proc() -> (m: Mesh_Data) {
+mesh_data_init :: proc(m: ^Mesh_Data) {
 	for &f in m.faces do f = make([dynamic]Face, 0, 4096)
 	return
 }
@@ -55,6 +55,6 @@ mesh_data_get_faces :: proc(m: ^Mesh_Data) -> []Face {
 	return res_faces
 }
 
-mesh_data_destroy :: proc(m: Mesh_Data) {
+mesh_data_deinit :: proc(m: Mesh_Data) {
 	for f in m.faces do delete(f)
 }
