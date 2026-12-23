@@ -86,6 +86,7 @@ renderer_update :: proc(r: ^Renderer, meshed_chunks: []m.Chunk_Meshed, frame_idx
 }
 
 renderer_upload :: proc(r: ^Renderer, arena: ^gpu.Arena) {
+	u.spall_scoped("renderer upload")
 	defer renderer_free_list(r)
 
 
@@ -127,10 +128,11 @@ renderer_draw :: proc(
 		face_dir: u32,
 	}
 	vp := u.camera_get_view_proj(cam)
+	vp_flat := ln.matrix_flatten(vp)
 	for coord, cm in r.meshes {
 		chunk := w.world_get_chunk_ptr(world, coord)
 		if chunk == nil || cm.faces_used == 0 do continue
-		start := time.tick_now()
+		chunk_pos := cast(u.Vec3)w.chunk_to_world(coord)
 		is_visible := u.frustum_intersects(cam.frustum, chunk.aabb)
 		if !is_visible do continue
 		offset: u32
@@ -157,13 +159,13 @@ renderer_draw :: proc(
 
 			data := gpu.arena_alloc(arena, Data)
 			data.cpu^ = {
-				vp       = ln.matrix_flatten(vp),
-				pos      = cast(u.Vec3)w.chunk_to_world(coord),
+				vp       = vp_flat,
+				pos      = chunk_pos,
 				faces    = rawptr(uintptr(cm.faces.ptr) + uintptr(offset * size_of(m.Face))),
 				palette  = palette.ptr,
 				face_dir = u32(dir),
 			}
-			gpu._cmd_draw(cmd_buf, data, {}, 4, count)
+			gpu.cmd_draw(cmd_buf, data, {}, 4, count)
 			r.stats.draw_calls += 1
 		}
 		r.stats.drawn_chunk_meshes += 1

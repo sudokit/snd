@@ -2,21 +2,15 @@ package meshing
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:container/topological_sort"
-import ln "core:math/linalg"
-import "core:mem"
-import "core:slice"
-import "vendor:android/camera"
 
 import "core:fmt"
-import "core:math"
-import "core:sync"
+import ln "core:math/linalg"
+import "core:slice"
 import "core:sync/chan"
 import "core:thread"
 import "core:time"
 
 import u "../../utils"
-import s "../stats"
 import w "../world"
 
 MAX_IN_FLIGHT :: 256
@@ -108,6 +102,7 @@ mesh_job_make :: proc(c: ^w.Chunk, n: [w.Chunk_Neighbor]^w.Chunk) -> ^Mesh_Job {
 }
 
 mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
+	u.spall_scoped("mesh chunk")
 	// generate 2d visibility planes for each direction
 	// a plane is basically [CHUNK_SIZE]u32
 	// so say this is PosZ, it has each x row at that z and its indexed by y (so kinda same as neighbors mask)
@@ -141,20 +136,22 @@ mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
 
 			// calculate visibility for left or NegX facing
 			// first we shift left by one
-			vis_negx_mask := row << 1
+			// vis_negx_mask := row << 1
 			// then we add the neighbor bit to the right so first bit
-			vis_negx_mask |= negx_bit
+			// vis_negx_mask |= negx_bit
 			// then we invert
-			vis_negx_mask = ~vis_negx_mask
+			// vis_negx_mask = ~vis_negx_mask
 			// lastly AND with our original row and we get NegX facing face visibility
-			vis_negx := row & vis_negx_mask
+			// vis_negx := row & vis_negx_mask
+			vis_negx := row & ~((row << 1) | negx_bit)
 
 			// repeat same for other direction (just shift other dir)
-			vis_posx_mask := row >> 1
+			// vis_posx_mask := row >> 1
 			// this time we add it to the left so shift by chunk mask
-			vis_posx_mask |= posx_bit << w.CHUNK_MASK
-			vis_posx_mask = ~vis_posx_mask
-			vis_posx := row & vis_posx_mask
+			// vis_posx_mask |= posx_bit << w.CHUNK_MASK
+			// vis_posx_mask = ~vis_posx_mask
+			// vis_posx := row & vis_posx_mask
+			vis_posx := row & ~((row >> 1) | (posx_bit << w.CHUNK_MASK))
 
 			// now we have both direction visibility masks for each axis along X
 			// to calculate z and y, its a bit easier, since they can just use complete rows instead of individual bits
@@ -162,38 +159,47 @@ mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
 			// so for each direction we need to check the row either above or below
 			// for NegY so facing downwards, only the chunk below can occlude our faces, so we need to check if y>0
 			// since if it is, we only need to check the row below inside the chunk
-			negy_mask := chunk.voxels[row_idx - 1] if y > 0 else neigh_masks[.Down][z]
+			// negy_mask := chunk.voxels[row_idx - 1] if y > 0 else neigh_masks[.Down][z]
 			// now we just calculate visbility with the inverse + AND steps
-			negy_mask = ~negy_mask
-			vis_negy := row & negy_mask
+			// negy_mask = ~negy_mask
+			// vis_negy := row & ~(chunk.voxels[row_idx - 1] if y > 0 else neigh_masks[.Down][z])
 			// same for other direction, but just inversed, but we need to this time check if y is at the top
-			posy_mask := chunk.voxels[row_idx + 1] if y < w.CHUNK_MASK else neigh_masks[.Up][z]
-			posy_mask = ~posy_mask
-			vis_posy := row & posy_mask
+			// posy_mask := chunk.voxels[row_idx + 1] if y < w.CHUNK_MASK else neigh_masks[.Up][z]
+			// posy_mask = ~posy_mask
+			// vis_posy :=
+			// 	row & ~(chunk.voxels[row_idx + 1] if y < w.CHUNK_MASK else neigh_masks[.Up][z])
 
 			// now we do for z faces, similar way as y, just row_index is changed according to how z changes
 			// (z changes with w.CHUNK_SIZE steps)
-			negz_mask :=
-				chunk.voxels[row_idx - w.CHUNK_SIZE] if z > 0 else neigh_masks[.Backward][y]
-			negz_mask = ~negz_mask
-			vis_negz := row & negz_mask
+			// negz_mask :=
+			// 	chunk.voxels[row_idx - w.CHUNK_SIZE] if z > 0 else neigh_masks[.Backward][y]
+			// negz_mask = ~negz_mask
+			// vis_negz :=
+			// row & ~(chunk.voxels[row_idx - w.CHUNK_SIZE] if z > 0 else neigh_masks[.Backward][y])
 			// same other way around
-			posz_mask :=
-				chunk.voxels[row_idx + w.CHUNK_SIZE] if z < w.CHUNK_MASK else neigh_masks[.Forward][y]
-			posz_mask = ~posz_mask
-			vis_posz := row & posz_mask
+			// posz_mask :=
+			// 	chunk.voxels[row_idx + w.CHUNK_SIZE] if z < w.CHUNK_MASK else neigh_masks[.Forward][y]
+			// posz_mask = ~posz_mask
+			// vis_posz :=
+			// 	row & ~(chunk.voxels[row_idx + w.CHUNK_SIZE] if z < w.CHUNK_MASK else neigh_masks[.Forward][y])
 
 			// now we have visibility masks for each direction for all x in y, z
 			// store the y axis planes
 			// y tells which y level we working on and z what row of visibility bits
 			// so x tells the visibility bit
-			vp[.NegY][y][z] = vis_negy
-			vp[.PosY][y][z] = vis_posy
+			vp[.NegY][y][z] =
+				row & ~(chunk.voxels[row_idx - 1] if y > 0 else neigh_masks[.Down][z])
+			vp[.PosY][y][z] =
+				row & ~(chunk.voxels[row_idx + 1] if y < w.CHUNK_MASK else neigh_masks[.Up][z])
 
 			// same as y, but this time z tells the level and y row
 			// same, x tells the visibility bit
-			vp[.NegZ][z][y] = vis_negz
-			vp[.PosZ][z][y] = vis_posz
+			vp[.NegZ][z][y] =
+				row &
+				~(chunk.voxels[row_idx - w.CHUNK_SIZE] if z > 0 else neigh_masks[.Backward][y])
+			vp[.PosZ][z][y] =
+				row &
+				~(chunk.voxels[row_idx + w.CHUNK_SIZE] if z < w.CHUNK_MASK else neigh_masks[.Forward][y])
 
 			// now construct x visibility planes
 			// could enevtually do with simd
@@ -208,37 +214,6 @@ mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
 			}
 		}
 	}
-	// only print one chunk visibility
-	// @(static) first := true
-	// defer first = false
-	// if first {
-	// 	fmt.printfln("== CHUNK %v ==\n", chunk.grid_pos)
-	// 	for planes, dir in vp {
-	// 		fmt.printfln("\n== %s ==", dir)
-	// 		if dir == .NegX || dir == .PosX {
-	// 			for plane, x in planes {
-	// 				for mask, z in plane {
-	// 					fmt.printfln("x=%d, z=%d: %032b", x, z, mask)
-	// 				}
-	// 			}
-	// 		} else if dir == .NegY || dir == .PosY {
-	// 			for plane, y in planes {
-	// 				for mask, z in plane {
-	// 					fmt.printfln("y=%d, z=%d: %032b", y, z, mask)
-
-	// 				}
-	// 			}
-	// 		} else {
-	// 			for plane, z in planes {
-	// 				for mask, y in plane {
-	// 					fmt.printfln("z=%d, y=%d: %032b", z, y, mask)
-
-	// 				}
-	// 			}
-	// 		}
-	// 	}
-	// }
-
 	// go trough each plane:
 	// 1. check if rows empty, if is, skip
 	// 2. find first set bit in current row
@@ -309,10 +284,10 @@ mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
 
 	}
 
-	// for each plane, call greedy quad and add faces for resulting quads
-	// we do
 	quads: [dynamic; w.CHUNK_SIZE * w.CHUNK_SIZE / 2]Quad
 	directions := [3][2]u.Direction{{.NegX, .PosX}, {.NegY, .PosY}, {.NegZ, .PosZ}}
+	// for each plane, call greedy quad and add faces for resulting quads
+	// we do:
 	for axis in 0 ..< 3 {
 		dir_neg := directions[axis][0]
 		dir_pos := directions[axis][1]
@@ -345,7 +320,7 @@ add_face :: #force_inline proc(
 	pos: u.Vec3i,
 	fd: u.Direction,
 	size: u.Vec2i,
-	type: u8 = 2,
+	type: u8 = 0,
 ) {
 	size := size
 	// match the shader's axis_u/axis_v for these directions
@@ -477,6 +452,9 @@ chunk_mesher_drain :: proc(cm: ^Chunk_Mesher($N), world: ^w.World) -> []Chunk_Me
 
 @(private = "file")
 meshing_worker :: proc(th: ^thread.Thread) {
+	u.spall_thread_init()
+	defer u.spall_thread_deinit()
+
 	td := (^Thread_Data)(th.data)
 	context.allocator = td.allocator
 	md := mesh_data_new()

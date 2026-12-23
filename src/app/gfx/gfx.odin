@@ -47,7 +47,7 @@ gfx_destroy :: proc(gfx: ^Gfx) {
 }
 
 gfx_resize :: proc(gfx: ^Gfx, new_size: u.Vec2i) {
-	gpu.queue_wait_idle(.Main)
+	// gpu.queue_wait_idle(.Main)
 	gpu.swapchain_resize(cast([2]u32)new_size)
 	gfx.resize_needed = false
 }

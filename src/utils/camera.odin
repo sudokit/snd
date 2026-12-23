@@ -26,7 +26,7 @@ camera_new :: proc(
 	up: u.Vec3 = {0, 1, 0},
 	move_speed: f32 = 25,
 	mouse_sens: f32 = 1,
-	fov: f32 = 90,
+	fov: f32 = 50,
 	aspect: f32 = 16 / 9,
 ) -> (
 	c: Camera,

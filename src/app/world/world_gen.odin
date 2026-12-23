@@ -20,7 +20,7 @@ WorldGen :: struct {
 }
 
 worldgen_default :: proc(seed: u32) -> WorldGen {
-	return {seed = seed, base_height = 0, amplitude = 64, frequency = 0.01, octaves = 4}
+	return {seed = seed, base_height = 31, amplitude = 32, frequency = 0.02, octaves = 4}
 }
 
 // Integer hash -> [0, 1)

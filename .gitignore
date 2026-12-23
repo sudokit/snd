@@ -1,2 +1,4 @@
 ./src.bin
 ./imgui.ini
+./trace_test.spall
+./rel

@@ -88,13 +88,13 @@ vert :: proc "vertex" (vid: u32 | SV_Vertex, inst: u32 | SV_Instance, data: ^Dat
     out.pos = data.vp * f32x4(world_pos, 1)
 
     // Palette lookup.
-    sun_dir := f32x3(0.4, 0.8, 0.3)
-    ao := 0.7
+    sun_dir := f32x3(0.5, 0.9, 0.4)
+    ao := 0.8
     sun := max(dot(normal, sun_dir), 0)
-    lighting := ao * (0.2 + sun * 0.8)
+    lighting := ao * (0.1 + sun * 0.8)
     color := data.palette[palette_idx]
 
-    out.color = f32x4(color * lighting, 1)
+    out.color = f32x4((normal * 0.5 + 0.5)* lighting, 1)
 
     return out
 }

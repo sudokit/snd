@@ -11,22 +11,23 @@ Plane :: struct {
 	dist:   f32,
 }
 
-plane_distance_to :: #force_inline proc(p: Plane, point: Vec3) -> f32 {
-	return ln.dot(p.normal, point) + p.dist
-}
-
 Frustum :: struct {
 	planes: [6]Plane,
 }
 
 frustum_intersects :: proc(f: Frustum, box: AABBi) -> bool {
 	for p in f.planes {
-		pos: Vec3
-		pos.x = p.normal.x >= 0 ? f32(box.max.x) : f32(box.min.x)
-		pos.y = p.normal.y >= 0 ? f32(box.max.y) : f32(box.min.y)
-		pos.z = p.normal.z >= 0 ? f32(box.max.z) : f32(box.min.z)
-		if plane_distance_to(p, pos) < 0 do return false
+		positive := Vec3 {
+			f32(box.max.x if p.normal.x >= 0 else box.min.x),
+			f32(box.max.y if p.normal.y >= 0 else box.min.y),
+			f32(box.max.z if p.normal.z >= 0 else box.min.z),
+		}
+
+		if ln.dot(p.normal, positive) + p.dist < 0 {
+			return false
+		}
 	}
+
 	return true
 }
 

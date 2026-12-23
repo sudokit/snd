@@ -46,6 +46,7 @@ App :: struct {
 		using camera: u.Camera,
 		mouse_locked: bool,
 		ignore_next:  bool,
+		block_pos:    u.Vec3,
 	},
 	desc_pool:      gpu.Descriptor_Pool,
 	depth:          struct {
@@ -61,7 +62,7 @@ App :: struct {
 	thread_pool:    thread.Pool,
 	app_stats:      s.App_Stats,
 	color_palette:  gpu.slice_t(u.Vec3),
-	chunk_mesher:   m.Chunk_Mesher(3),
+	chunk_mesher:   m.Chunk_Mesher(5),
 }
 
 ga: ^App
@@ -69,6 +70,24 @@ ga: ^App
 app_init :: proc() -> bool {
 	ga = new(App)
 	ctx := context
+
+	thread.pool_init(&ga.thread_pool, context.allocator, os.get_processor_core_count() - 2)
+	thread.pool_start(&ga.thread_pool)
+
+	ga.world = w.world_new()
+	g := w.worldgen_default(u32(time.read_cycle_counter()))
+	WORLD_SIZE :: 12
+	DEPTH :: 1
+	w.worldgen_area(
+		g,
+		&ga.world,
+		&ga.thread_pool,
+		-{WORLD_SIZE, DEPTH, WORLD_SIZE},
+		{WORLD_SIZE, DEPTH, WORLD_SIZE},
+	)
+
+	u.spall_init()
+	u.spall_thread_init()
 
 	ga.window.size = {800, 600}
 	window_err: gfx.Window_Error
@@ -162,21 +181,6 @@ app_init :: proc() -> bool {
 	ga.desc_pool = gpu.descriptor_pool_create()
 	ui.ui_init(&ga.window, &ga.desc_pool, &ga.graphics.frame.semaphore, &ga.graphics.frame.next)
 
-	thread.pool_init(&ga.thread_pool, context.allocator, os.get_processor_core_count() - 2)
-	thread.pool_start(&ga.thread_pool)
-
-	ga.world = w.world_new()
-	g := w.worldgen_default(u32(time.read_cycle_counter()))
-	WORLD_SIZE :: 16
-	DEPTH :: 1
-	w.worldgen_area(
-		g,
-		&ga.world,
-		&ga.thread_pool,
-		-{WORLD_SIZE, DEPTH, WORLD_SIZE},
-		{WORLD_SIZE, DEPTH, WORLD_SIZE},
-	)
-
 	// w.chunk_set_voxel(chunk, 0, true)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, 0), true, .Sand)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {0, 1, 0}), true, .Sand)
@@ -213,9 +217,12 @@ app_deinit :: proc() {
 	gfx.gfx_destroy(&ga.graphics)
 	gfx.window_destroy(ga.window)
 	free(ga)
+	u.spall_thread_deinit()
+	u.spall_deinit()
 }
 
 app_frame :: proc(dt: f32) -> bool {
+	u.spall_scoped("app frame")
 	fps := 1 / dt
 	ga.app_stats.dt = dt
 	ga.app_stats.fps = fps
@@ -236,7 +243,7 @@ app_frame :: proc(dt: f32) -> bool {
 
 	r.renderer_update(&ga.renderer, meshed_chunks, ga.graphics.frame.next)
 	r.renderer_upload(&ga.renderer, &gfx.gfx_get_frame_data(&ga.graphics).arena)
-	r.renderer_remove_missing(&ga.renderer, &ga.world, ga.graphics.frame.next)
+	if ga.graphics.frame.next % 4 == 0 do r.renderer_remove_missing(&ga.renderer, &ga.world, ga.graphics.frame.next)
 
 	if ga.camera.mouse_locked {
 		keys := sdl.GetKeyboardState(nil)
@@ -249,8 +256,12 @@ app_frame :: proc(dt: f32) -> bool {
 		if keys[sdl.Scancode.LCTRL] do dir += u.direction_map[.NegY]
 		u.camera_process_movement(&ga.camera, dir, dt, keys[sdl.Scancode.LSHIFT])
 	}
+	@(static) update_frustum := true
 	vp := u.camera_get_view_proj(&ga.camera)
-	u.camera_update_frustum(&ga.camera, vp)
+	if update_frustum {
+		u.camera_update_frustum(&ga.camera, vp)
+		ga.camera.block_pos = ga.camera.pos
+	}
 
 	u.file_watcher_update(&ga.shader_watcher)
 
@@ -306,6 +317,7 @@ app_frame :: proc(dt: f32) -> bool {
 				im.Separator()
 				im.InputFloat("Camera yaw", &ga.camera.yaw)
 				im.InputFloat("Camera pitch", &ga.camera.pitch)
+				im.Checkbox("Update view frustum", &update_frustum)
 			}
 
 			if im.BeginTabItem("Stats") {
@@ -384,7 +396,7 @@ app_frame :: proc(dt: f32) -> bool {
 		data.cpu^ = {
 			verts = ga.cube.vertices.gpu.ptr,
 			vp    = ln.matrix_flatten(vp),
-			pos   = {1, 1, 1},
+			pos   = ga.camera.block_pos,
 		}
 		gpu.cmd_draw_indexed(f.cmd_buf, data, {}, ga.cube.indices)
 	}
