@@ -3,26 +3,36 @@ package world
 import u "../../utils"
 import "base:intrinsics"
 
-CHUNK_SIZE :: 64
-CHUNK_SHIFT :: 6
+Chunk_Neighbor :: enum (u8) {
+	Forward,
+	Backward,
+	Up,
+	Down,
+	Left,
+	Right,
+}
+
+CHUNK_SIZE :: 32
+CHUNK_SHIFT :: 5
 CHUNK_MASK :: CHUNK_SIZE - 1
 CHUNK_VOLUME :: CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE
 
 #assert(CHUNK_SIZE == 1 << CHUNK_SHIFT)
 
 Chunk :: struct {
-	voxels:          [CHUNK_VOLUME / 64]u64 `fmt:"-"`,
+	voxels:          [CHUNK_VOLUME / 32]u32 `fmt:"-"`,
 	color_indices:   [CHUNK_VOLUME / 2]u8,
 	solid_count:     u32,
 	grid_pos:        u.Vec3i,
 	revision:        u32,
 	meshed_revision: u32,
 	aabb:            u.AABBi,
+	meshing:         bool,
 }
 
 @(private)
-chunk_idx :: #force_inline proc(pos: u.Vec3i) -> u32 {
-	return u32(pos.x) | (u32(pos.y) << CHUNK_SHIFT) | (u32(pos.z) << (2 * CHUNK_SHIFT))
+chunk_idx :: #force_inline proc(pos: u.Vec3i) -> u16 {
+	return u16(pos.x) | (u16(pos.y) << CHUNK_SHIFT) | (u16(pos.z) << (2 * CHUNK_SHIFT))
 }
 
 chunk_pos_inside :: #force_inline proc(pos: u.Vec3i) -> bool {
@@ -31,7 +41,7 @@ chunk_pos_inside :: #force_inline proc(pos: u.Vec3i) -> bool {
 
 chunk_get_voxel_unchecked :: #force_inline proc(c: ^Chunk, pos: u.Vec3i) -> bool #no_bounds_check {
 	idx := chunk_idx(pos)
-	return (c.voxels[idx >> 6] >> (idx & 63)) & 1 != 0
+	return (c.voxels[idx >> CHUNK_SHIFT] >> (idx & CHUNK_MASK)) & 1 != 0
 }
 
 chunk_get_voxel :: #force_inline proc(c: ^Chunk, pos: u.Vec3i) -> bool #no_bounds_check {
@@ -65,8 +75,8 @@ chunk_set_voxel_unchecked :: #force_inline proc(
 	type: Voxel_Type,
 ) -> bool #no_bounds_check {
 	idx := chunk_idx(pos)
-	word := &c.voxels[idx >> 6]
-	mask := u64(1) << (idx & 63)
+	word := &c.voxels[idx >> CHUNK_SHIFT]
+	mask := u32(1) << (idx & CHUNK_MASK)
 	was_solid := word^ & mask != 0
 
 	if solid {
@@ -98,6 +108,28 @@ chunk_set_voxel :: #force_inline proc(
 	return chunk_set_voxel_unchecked(c, pos, solid, type)
 }
 
+chunk_fill :: proc(c: ^Chunk, solid: bool, type: Voxel_Type) {
+	if solid {
+		for &row in c.voxels {
+			row = max(u32)
+		}
+
+		color := u8(type) & 0x0F
+		packed_color := color | (color << 4)
+
+		for &entry in c.color_indices {
+			entry = packed_color
+		}
+		c.solid_count = CHUNK_VOLUME
+	} else {
+		for &row in c.voxels {
+			row = 0
+		}
+		c.solid_count = 0
+	}
+	c.revision += 1
+}
+
 
 chunk_is_empty :: #force_inline proc(c: ^Chunk) -> bool {
 	return c.solid_count == 0
@@ -107,7 +139,7 @@ chunk_is_full :: #force_inline proc(c: ^Chunk) -> bool {
 	return c.solid_count == CHUNK_VOLUME
 }
 
-chunk_is_buried :: proc(c: ^Chunk, n: [Neighbor_Dir]^Chunk) -> bool {
+chunk_is_buried :: proc(c: ^Chunk, n: [Chunk_Neighbor]^Chunk) -> bool {
 	if !chunk_is_full(c) do return false
 	for nb in n {
 		if nb == nil || !chunk_is_full(nb) do return false
@@ -138,11 +170,11 @@ chunk_edit_row :: proc(
 	solid: bool,
 	type: Voxel_Type,
 ) -> (
-	changed: u64,
+	changed: u32,
 ) {
-	mask := (max(u64) >> u32(63 - (x1 - x0))) << u32(x0)
+	mask := (max(u32) >> u32(CHUNK_MASK - (x1 - x0))) << u32(x0)
 	base := chunk_idx({0, y, z})
-	word := &c.voxels[base >> 6]
+	word := &c.voxels[base >> CHUNK_SHIFT]
 
 	if !solid {
 		changed = word^ & mask
@@ -157,12 +189,12 @@ chunk_edit_row :: proc(
 
 	color := u8(type) & 0x0F
 	for x in x0 ..= x1 {
-		i := base + u32(x)
+		i := base + u16(x)
 		entry := &c.color_indices[i >> 1]
 		shift := (i & 1) * 4
 		if (entry^ >> shift) & 0x0F != color {
 			entry^ = (entry^ & ~(u8(0x0F) << shift)) | (color << shift)
-			changed |= u64(1) << u32(x)
+			changed |= u32(1) << u32(x)
 		}
 	}
 	return

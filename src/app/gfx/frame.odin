@@ -25,7 +25,6 @@ gfx_frame_begin :: proc(gfx: ^Gfx) -> (f: Frame, ok: bool) {
 		gfx.resize_needed = true
 		return {}, false
 	}
-
 	f.data = gfx_get_frame_data(gfx)
 	f.cmd_buf = gpu.commands_begin(.Main)
 
@@ -38,4 +37,5 @@ gfx_frame_end :: proc(gfx: ^Gfx, f: Frame) {
 
 	gpu.swapchain_present(.Main, gfx.frame.semaphore, gfx.frame.next)
 	gfx.frame.next += 1
+	gpu.arena_free_all(&f.data.arena)
 }

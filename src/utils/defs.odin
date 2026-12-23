@@ -11,23 +11,27 @@ Vec3i :: [3]i32
 Vec3u :: [3]u32
 
 Direction :: enum (u8) {
+	NegX = 0,
 	PosX,
-	NegX,
-	PosY,
 	NegY,
-	PosZ,
+	PosY,
 	NegZ,
+	PosZ,
 }
+
+// direction_opposite :: #force_inline proc(dir: Direction) -> Direction {
+// 	return Direction(u8(dir) ~ 1)
+// }
 
 // positive x is right, positive y is up, negative z is forward
 @(rodata)
 direction_map := [Direction]Vec3 {
-	.PosY = {0, 1, 0},
-	.NegY = {0, -1, 0},
 	.NegX = {-1, 0, 0},
 	.PosX = {1, 0, 0},
-	.PosZ = {0, 0, 1},
+	.NegY = {0, -1, 0},
+	.PosY = {0, 1, 0},
 	.NegZ = {0, 0, -1},
+	.PosZ = {0, 0, 1},
 }
 
 // dir_to_vec :: #force_inline proc "contextless" (

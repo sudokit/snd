@@ -2,6 +2,7 @@ package renderer
 
 import "core:fmt"
 import ln "core:math/linalg"
+import "core:mem"
 import "core:time"
 
 import "shared:no_gfx_api/gpu"
@@ -13,13 +14,15 @@ import w "../world"
 
 Chunk_Mesh :: struct {
 	faces:                gpu.slice_t(m.Face),
+	counts:               [u.Direction]u32,
 	faces_used, face_cap: u32,
 	built_revision:       u32,
 	pos:                  u.Vec3i,
 }
 
 Chunk_Mesh_Upload :: struct {
-	md:              m.Mesh_Data,
+	faces:           []m.Face,
+	counts:          [u.Direction]u32,
 	coord:           u.Vec3i,
 	meshed_revision: u32,
 	frame_idx:       u64,
@@ -57,33 +60,45 @@ renderer_destroy :: proc(r: ^Renderer) {
 	delete(r.free_list)
 }
 
-renderer_update :: proc(r: ^Renderer, meshed_chunks: []m.Meshed_Chunk, frame_idx: u64) {
+
+renderer_update :: proc(r: ^Renderer, meshed_chunks: []m.Chunk_Meshed, frame_idx: u64) {
 	for &chunk in meshed_chunks {
-		if !should_upload(r, chunk.coord, chunk.meshed_revision, &chunk.md) {
-			continue
+		if mesh, ok := r.meshes[chunk.coord]; ok {
+			if mesh.built_revision == chunk.meshed_revision {
+				delete(chunk.faces)
+				chunk.faces = nil
+				continue
+			}
 		}
+
 		append(
 			&r.uploads,
 			Chunk_Mesh_Upload {
-				md              = chunk.md, // ownership transferred
-				coord           = chunk.coord,
+				counts = chunk.counts,
+				faces = chunk.faces,
+				coord = chunk.coord,
 				meshed_revision = chunk.meshed_revision,
-				frame_idx       = frame_idx,
+				frame_idx = frame_idx,
 			},
 		)
+		chunk.faces = nil
 	}
 }
 
 renderer_upload :: proc(r: ^Renderer, arena: ^gpu.Arena) {
+	defer renderer_free_list(r)
+
+
 	r.stats.uploaded_meshes = 0
 	if len(r.uploads) == 0 do return
 
 	defer {
-		for up in r.uploads do m.mesh_data_destroy(up.md)
+		for up in r.uploads do delete(up.faces)
 		clear(&r.uploads)
 	}
 
 	cmd := gpu.commands_begin(.Main)
+	gpu.cmd_barrier(cmd, .All, .Transfer, {})
 	defer {
 		gpu.cmd_barrier(cmd, .Transfer, .All, {})
 		gpu.queue_submit(.Main, {cmd})
@@ -105,10 +120,11 @@ renderer_draw :: proc(
 	r.stats.drawn_chunk_meshes = 0
 	r.stats.draw_calls = 0
 	Data :: struct {
-		faces:   rawptr,
-		vp:      [16]f32,
-		pos:     u.Vec3,
-		palette: rawptr,
+		faces:    rawptr,
+		palette:  rawptr,
+		vp:       [16]f32,
+		pos:      u.Vec3,
+		face_dir: u32,
 	}
 	vp := u.camera_get_view_proj(cam)
 	for coord, cm in r.meshes {
@@ -117,17 +133,40 @@ renderer_draw :: proc(
 		start := time.tick_now()
 		is_visible := u.frustum_intersects(cam.frustum, chunk.aabb)
 		if !is_visible do continue
-		data := gpu.arena_alloc(arena, Data)
-		data.cpu^ = {
-			vp      = ln.matrix_flatten(vp),
-			pos     = cast(u.Vec3)w.chunk_to_world(coord),
-			faces   = cm.faces.ptr,
-			palette = palette.ptr,
-		}
+		offset: u32
+		for count, dir in cm.counts {
+			defer offset += count
+			if count == 0 do continue
 
-		gpu._cmd_draw(cmd_buf, data, {}, 4, cm.faces_used)
+			facing: bool
+			switch dir {
+			case .NegX:
+				facing = cam.pos.x < f32(chunk.aabb.max.x)
+			case .PosX:
+				facing = cam.pos.x > f32(chunk.aabb.min.x)
+			case .NegY:
+				facing = cam.pos.y < f32(chunk.aabb.max.y)
+			case .PosY:
+				facing = cam.pos.y > f32(chunk.aabb.min.y)
+			case .NegZ:
+				facing = cam.pos.z < f32(chunk.aabb.max.z)
+			case .PosZ:
+				facing = cam.pos.z > f32(chunk.aabb.min.z)
+			}
+			if !facing do continue
+
+			data := gpu.arena_alloc(arena, Data)
+			data.cpu^ = {
+				vp       = ln.matrix_flatten(vp),
+				pos      = cast(u.Vec3)w.chunk_to_world(coord),
+				faces    = rawptr(uintptr(cm.faces.ptr) + uintptr(offset * size_of(m.Face))),
+				palette  = palette.ptr,
+				face_dir = u32(dir),
+			}
+			gpu._cmd_draw(cmd_buf, data, {}, 4, count)
+			r.stats.draw_calls += 1
+		}
 		r.stats.drawn_chunk_meshes += 1
-		r.stats.draw_calls += 1
 	}
 }
 
@@ -156,10 +195,10 @@ apply_mesh_upload :: proc(
 	cmd: gpu.Command_Buffer,
 	up: ^Chunk_Mesh_Upload,
 ) {
-	num_faces := u32(len(up.md.faces))
+	num_faces := u32(len(up.faces))
 	cm, exists := &r.meshes[up.coord]
 
-	// --- Case 1: completely empty mesh → remove entry ---
+	// completely empty mesh -> remove entry
 	if num_faces == 0 {
 		if exists {
 			queue_free(r, cm.faces.gpu, cm.face_cap, up.frame_idx)
@@ -170,14 +209,14 @@ apply_mesh_upload :: proc(
 		return
 	}
 
-	// --- Case 2: new entry ---
+	// new entry
 	if !exists {
 		r.meshes[up.coord] = {}
 		cm = &r.meshes[up.coord]
 		r.stats.chunk_meshes += 1
 	}
 
-	// --- Case 3: size change → free old buffer ---
+	// size change -> free old buffer
 	grow := num_faces > cm.face_cap
 	shrink := cm.face_cap > 64 && num_faces < cm.face_cap / 4
 
@@ -191,33 +230,27 @@ apply_mesh_upload :: proc(
 		r.stats.chunks_mem_allocated += f32(cm.face_cap * size_of(m.Face))
 	}
 
-	// --- Always update bookkeeping and copy ---
+	// update bookkeeping and copy
 	r.stats.faces += i32(num_faces) - i32(cm.faces_used)
 	cm.faces_used = num_faces
 	cm.built_revision = up.meshed_revision
 	cm.pos = up.coord
 
 	qs := gpu.arena_alloc(arena, m.Face, int(num_faces))
-	copy(qs.cpu, up.md.faces[:])
+	mem.copy_non_overlapping(
+		raw_data(qs.cpu),
+		raw_data(up.faces),
+		int(num_faces) * size_of(m.Face),
+	)
 	gpu.cmd_mem_copy_raw(
 		cmd,
 		gpu.subslice(cm.faces, 0, int(num_faces)),
 		qs.gpu,
 		size_of(m.Face) * int(num_faces),
 	)
+	cm.counts = up.counts
 
 	r.stats.uploaded_meshes += 1
-}
-
-@(private = "file")
-should_upload :: proc(r: ^Renderer, coord: u.Vec3i, revision: u32, md: ^m.Mesh_Data) -> bool {
-	if mesh, ok := r.meshes[coord]; ok {
-		if mesh.built_revision == revision {
-			m.mesh_data_destroy(md^)
-			return false
-		}
-	}
-	return true
 }
 
 @(private = "file")

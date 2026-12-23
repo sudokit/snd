@@ -20,7 +20,7 @@ WorldGen :: struct {
 }
 
 worldgen_default :: proc(seed: u32) -> WorldGen {
-	return {seed = seed, base_height = 32, amplitude = 24, frequency = 0.01, octaves = 4}
+	return {seed = seed, base_height = 0, amplitude = 64, frequency = 0.01, octaves = 4}
 }
 
 // Integer hash -> [0, 1)
@@ -94,7 +94,7 @@ worldgen_chunk :: proc(g: WorldGen, cpos: u.Vec3i) -> (c: Chunk) {
 		for ly in 0 ..= top {
 			idx := chunk_idx({T(lx), T(ly), T(lz)})
 			type := Voxel_Type.Grass if idx % 2 == 0 else .Sand
-			c.voxels[idx / 64] |= u64(1) << (idx % 64)
+			c.voxels[idx / 32] |= u32(1) << (idx % 32)
 			byte_idx := idx / 2
 			if idx % 2 == 0 {
 				c.color_indices[byte_idx] = (c.color_indices[byte_idx] & 0xF0) | (u8(type) & 0x0F)

@@ -2,10 +2,16 @@ package meshing
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:math"
+import "core:container/topological_sort"
+import ln "core:math/linalg"
+import "core:mem"
+import "core:slice"
+import "vendor:android/camera"
 
 import "core:fmt"
+import "core:math"
 import "core:sync"
+import "core:sync/chan"
 import "core:thread"
 import "core:time"
 
@@ -13,213 +19,483 @@ import u "../../utils"
 import s "../stats"
 import w "../world"
 
-// TODO: greedy meshing
-// TODO: merge chunk meshes?
+MAX_IN_FLIGHT :: 256
 
-mesh_chunk :: proc(c: ^w.Chunk, neighbors: [w.Neighbor_Dir]^w.Chunk, md: ^Mesh_Data) {
-	missing_if_full := bit_set[w.Neighbor_Dir]{}
+Mesh_Job :: struct {
+	chunk:   w.Chunk,
+	borders: [w.Chunk_Neighbor][w.CHUNK_SIZE]u32,
+}
 
-	for z in 0 ..< w.CHUNK_SIZE do for y in 0 ..< w.CHUNK_SIZE {
-		// for y in 0 ..< w.CHUNK_SIZE {
-		idx := w.chunk_row_index(y, z)
-		row := c.voxels[idx]
+mesh_job_make :: proc(c: ^w.Chunk, n: [w.Chunk_Neighbor]^w.Chunk) -> ^Mesh_Job {
+	// TODO: no need to loop if we dont have neighbors (more fine grained, idk if worth it)
+	job := new(Mesh_Job)
+	job.chunk = c^
 
-		// Nothing to mesh.
-		if row == 0 do continue
+	// if all neighbors are nil, no need to build neighbor masks
+	no_neighbors := true
+	for neighbor in n do no_neighbors &= neighbor == nil
+	if no_neighbors do return job
 
-		visible_neg_x := row & ~(row << 1)
-		visible_pos_x := row & ~(row >> 1)
+	M :: w.CHUNK_MASK
 
-		if neighbor := neighbors[.Left]; neighbor != nil {
-			visible_neg_x &= ~(neighbor.voxels[idx] >> w.CHUNK_MASK)
-		} else if .Left in missing_if_full {
-			visible_neg_x &= ~u64(1)
+	// these masks are for faces, so left voxel needs to know the right face
+	// of the neighboring voxel vice versa
+	// same for say bottom (NegX), we need to know the neighboring chunks top face so up (PosX)
+
+	// store left (NegX) and right (PosX) neighbors for current chunk
+	// in a u32. axes are z and y, so accessed with
+	// borders[left/right][z] << u32(y) for individual neighbor and
+	// borders[left/right][z] for all neighbors on left/right given a z (so layed out vertically along y axis)
+	// so masks are columns along y, stacked vertically along z
+	x_neighbors: {
+		nb_left := n[.Left]
+		nb_right := n[.Right]
+		if nb_left == nil && nb_right == nil do break x_neighbors
+		for z in 0 ..< w.CHUNK_SIZE {
+			for y in 0 ..< w.CHUNK_SIZE {
+				if nb_left != nil {
+					// so we fetch the row of voxels @ y, z
+					// and check if the left most (so since this is neighboring chunk, its that
+					// chunks last voxel so at bit pos 31 aka M) is solid (so bit is 1 thus & 1)
+					bit_negx := (nb_left.voxels[w.chunk_row_index(y, z)] >> M) & 1
+					// than we move that bit to the position of y (since z is the column and y is its
+					// position in that columb)
+					job.borders[.Left][z] |= bit_negx << u32(y)
+				}
+
+				if nb_right != nil {
+					// same for right, and now its the neighboring chunks first voxel, so at bit pos 0
+					bit_posx := nb_right.voxels[w.chunk_row_index(y, z)] & 1
+					job.borders[.Right][z] |= bit_posx << u32(y)
+				}
+			}
 		}
-		if neighbor := neighbors[.Right]; neighbor != nil {
-			visible_pos_x &= ~((neighbor.voxels[idx] & 1) << w.CHUNK_MASK)
-		} else if .Right in missing_if_full {
-			visible_pos_x &= ~(u64(1) << w.CHUNK_MASK)
-		}
-
-		visible_neg_y: u64
-		visible_pos_y: u64
-
-		if y > 0 {
-			visible_neg_y = row & ~c.voxels[idx - 1]
-		} else if neighbor := neighbors[.Down]; neighbor != nil {
-			visible_neg_y = row & ~neighbor.voxels[w.chunk_row_index(w.CHUNK_MASK, z)]
-		} else {
-			visible_neg_y = .Down in missing_if_full ? 0 : row
-		}
-
-		if y < w.CHUNK_MASK {
-			visible_pos_y = row & ~c.voxels[idx + 1]
-		} else if neighbor := neighbors[.Up]; neighbor != nil {
-			visible_pos_y = row & ~neighbor.voxels[w.chunk_row_index(0, z)]
-		} else {
-			visible_pos_y = .Up in missing_if_full ? 0 : row
-		}
-
-		visible_neg_z: u64
-		visible_pos_z: u64
-
-		if z > 0 {
-			visible_neg_z = row & ~c.voxels[idx - w.CHUNK_SIZE]
-		} else if neighbor := neighbors[.Backward]; neighbor != nil {
-			visible_neg_z = row & ~neighbor.voxels[w.chunk_row_index(y, w.CHUNK_MASK)]
-		} else {
-			visible_neg_z = .Backward in missing_if_full ? 0 : row
-		}
-
-		if z < w.CHUNK_MASK {
-			visible_pos_z = row & ~c.voxels[idx + w.CHUNK_SIZE]
-		} else if neighbor := neighbors[.Forward]; neighbor != nil {
-			visible_pos_z = row & ~neighbor.voxels[w.chunk_row_index(y, 0)]
-		} else {
-			visible_pos_z = .Forward in missing_if_full ? 0 : row
-		}
-
-		emit_faces(md, visible_neg_x, i32(y), i32(z), .NegX, c)
-		emit_faces(md, visible_pos_x, i32(y), i32(z), .PosX, c)
-		emit_faces(md, visible_neg_y, i32(y), i32(z), .NegY, c)
-		emit_faces(md, visible_pos_y, i32(y), i32(z), .PosY, c)
-		emit_faces(md, visible_neg_z, i32(y), i32(z), .NegZ, c)
-		emit_faces(md, visible_pos_z, i32(y), i32(z), .PosZ, c)
 	}
+
+
+	// bottom (NegY), top (PosY), back (NegZ) and front (PosZ) neighbor masks
+	nb_down := n[.Down]
+	nb_up := n[.Up]
+	nb_forward := n[.Backward]
+	nb_backward := n[.Forward]
+	// dont loop if we dont need to, since we dont have any neighbors in those directions
+	if nb_down == nil && nb_up == nil && nb_forward == nil && nb_backward == nil do return job
+
+	// we only need to iterate trough all rows along one axis, this time z axis
+	// since our neighbor mask is indexed with z or y coord (we do z and y at the same time so z is for forward
+	// and backward indexing and y for up/down)
+	// and for z and y, we can use entire x rows
+	for i in 0 ..< w.CHUNK_SIZE {
+		// for the bottom, we fetch the top row of the chunk below, thus M instead of 0
+		// for the row index. we set that x row as the y mask in z=i pos (so z changes, aka along y axis)
+		if nb_down != nil do job.borders[.Down][i] = nb_down.voxels[w.chunk_row_index(M, i)]
+		// same, but this time the bottom row so 0 (since we are below the chunk)
+		if nb_up != nil do job.borders[.Up][i] = nb_up.voxels[w.chunk_row_index(0, i)]
+		// this time we fetch the are infront of the chunk, so we fetch the neighboring
+		// chunks furthest row. also this time we fetch the row along z axis
+		if nb_forward != nil do job.borders[.Backward][i] = nb_forward.voxels[w.chunk_row_index(i, M)]
+		// same, but since we are behind, we fetch the first row
+		if nb_backward != nil do job.borders[.Forward][i] = nb_backward.voxels[w.chunk_row_index(i, 0)]
+	}
+
+	// for mask, dir in job.borders {
+	// 	for z in 0 ..< len(mask) {
+	// 		fmt.printfln("dir=%v, z=%02d: %032b", dir, z, mask[z])
+	// 	}
 	// }
+
+	return job
 }
 
-@(private = "file")
-emit_faces :: #force_inline proc(
-	m: ^Mesh_Data,
-	visible: u64,
-	y, z: i32,
-	dir: u.Direction,
-	chunk: ^w.Chunk,
-) {
-	v := visible
-	for v != 0 {
-		x := i32(intrinsics.count_trailing_zeros(v))
-		type := w.chunk_get_voxel_palette_index_unchecked(chunk, {x, y, z})
-		add_face(m, {x, y, z}, dir, type)
-		v &= v - 1
+mesh_chunk :: proc(job: ^Mesh_Job, md: ^Mesh_Data) {
+	// generate 2d visibility planes for each direction
+	// a plane is basically [CHUNK_SIZE]u32
+	// so say this is PosZ, it has each x row at that z and its indexed by y (so kinda same as neighbors mask)
+	// TODO: collapse two w.CHUNK_SIZE arrays into one for cache locality or idk?
+	Visibility_Planes :: [u.Direction][w.CHUNK_SIZE][w.CHUNK_SIZE]u32
+	vp: Visibility_Planes
+	// so 6 visibility planes:
+	// NegX, PosX: axes are y and z, column or "row" go along y and change with z
+	// NegY, PosY: axes are x and z, rows go along x and change with z
+	// NegZ, PosZ: axes are x and y, rows go along x and change with y
+
+	// since our voxels x axis are in rows, we dont need to separately iter that axis
+	chunk := job.chunk
+	neigh_masks := job.borders
+	// populate visibility planes all axes at the same time
+	for z in 0 ..< w.CHUNK_SIZE {
+		for y in 0 ..< w.CHUNK_SIZE {
+			// so this is our row index given y and z
+			// can imagine looking at shelfs with long crates on them (our x axis voxels)
+			// and calculating how many shelfs do i need to go from bottom left (wrapping
+			// around at edge) until i reach my (y, z) crate
+			row_idx := w.chunk_row_index(y, z)
+			row := chunk.voxels[row_idx]
+
+			// == x visibility
+			// get the left and right bits from neighbors given z and y (same crate analogy)
+			// we want the left neighbor chunks occupancy mask since NegX face will face into that direction
+			negx_bit := (neigh_masks[.Left][z] >> u32(y)) & 1
+			// same but inversed
+			posx_bit := (neigh_masks[.Right][z] >> u32(y)) & 1
+
+			// calculate visibility for left or NegX facing
+			// first we shift left by one
+			vis_negx_mask := row << 1
+			// then we add the neighbor bit to the right so first bit
+			vis_negx_mask |= negx_bit
+			// then we invert
+			vis_negx_mask = ~vis_negx_mask
+			// lastly AND with our original row and we get NegX facing face visibility
+			vis_negx := row & vis_negx_mask
+
+			// repeat same for other direction (just shift other dir)
+			vis_posx_mask := row >> 1
+			// this time we add it to the left so shift by chunk mask
+			vis_posx_mask |= posx_bit << w.CHUNK_MASK
+			vis_posx_mask = ~vis_posx_mask
+			vis_posx := row & vis_posx_mask
+
+			// now we have both direction visibility masks for each axis along X
+			// to calculate z and y, its a bit easier, since they can just use complete rows instead of individual bits
+			// first for y
+			// so for each direction we need to check the row either above or below
+			// for NegY so facing downwards, only the chunk below can occlude our faces, so we need to check if y>0
+			// since if it is, we only need to check the row below inside the chunk
+			negy_mask := chunk.voxels[row_idx - 1] if y > 0 else neigh_masks[.Down][z]
+			// now we just calculate visbility with the inverse + AND steps
+			negy_mask = ~negy_mask
+			vis_negy := row & negy_mask
+			// same for other direction, but just inversed, but we need to this time check if y is at the top
+			posy_mask := chunk.voxels[row_idx + 1] if y < w.CHUNK_MASK else neigh_masks[.Up][z]
+			posy_mask = ~posy_mask
+			vis_posy := row & posy_mask
+
+			// now we do for z faces, similar way as y, just row_index is changed according to how z changes
+			// (z changes with w.CHUNK_SIZE steps)
+			negz_mask :=
+				chunk.voxels[row_idx - w.CHUNK_SIZE] if z > 0 else neigh_masks[.Backward][y]
+			negz_mask = ~negz_mask
+			vis_negz := row & negz_mask
+			// same other way around
+			posz_mask :=
+				chunk.voxels[row_idx + w.CHUNK_SIZE] if z < w.CHUNK_MASK else neigh_masks[.Forward][y]
+			posz_mask = ~posz_mask
+			vis_posz := row & posz_mask
+
+			// now we have visibility masks for each direction for all x in y, z
+			// store the y axis planes
+			// y tells which y level we working on and z what row of visibility bits
+			// so x tells the visibility bit
+			vp[.NegY][y][z] = vis_negy
+			vp[.PosY][y][z] = vis_posy
+
+			// same as y, but this time z tells the level and y row
+			// same, x tells the visibility bit
+			vp[.NegZ][z][y] = vis_negz
+			vp[.PosZ][z][y] = vis_posz
+
+			// now construct x visibility planes
+			// could enevtually do with simd
+			// only iterate set bits, no need to do whole chunk size
+			for m := vis_negx; m != 0; m &= m - 1 {
+				x := intrinsics.count_trailing_zeros(m)
+				vp[.NegX][x][z] |= 1 << u32(y)
+			}
+			for m := vis_posx; m != 0; m &= m - 1 {
+				x := intrinsics.count_trailing_zeros(m)
+				vp[.PosX][x][z] |= 1 << u32(y)
+			}
+		}
+	}
+	// only print one chunk visibility
+	// @(static) first := true
+	// defer first = false
+	// if first {
+	// 	fmt.printfln("== CHUNK %v ==\n", chunk.grid_pos)
+	// 	for planes, dir in vp {
+	// 		fmt.printfln("\n== %s ==", dir)
+	// 		if dir == .NegX || dir == .PosX {
+	// 			for plane, x in planes {
+	// 				for mask, z in plane {
+	// 					fmt.printfln("x=%d, z=%d: %032b", x, z, mask)
+	// 				}
+	// 			}
+	// 		} else if dir == .NegY || dir == .PosY {
+	// 			for plane, y in planes {
+	// 				for mask, z in plane {
+	// 					fmt.printfln("y=%d, z=%d: %032b", y, z, mask)
+
+	// 				}
+	// 			}
+	// 		} else {
+	// 			for plane, z in planes {
+	// 				for mask, y in plane {
+	// 					fmt.printfln("z=%d, y=%d: %032b", z, y, mask)
+
+	// 				}
+	// 			}
+	// 		}
+	// 	}
+	// }
+
+	// go trough each plane:
+	// 1. check if rows empty, if is, skip
+	// 2. find first set bit in current row
+	// 3. count consecutive bits from first set bit -> initial width
+	// 4. extend to subsequent rows
+	//    - for each subsequent row, check if all our bits are also set (bits inside width)
+	//    - if they are, extend height
+	//    - else stop
+	// 8. emit a face with pos (where we started) size (width, height) and dir (current plane dir)
+	// 9. clear bits belonging to the rect we just created
+	// 10. repeat
+
+	Quad :: struct {
+		start: [2]i32,
+		size:  [2]i32,
+	}
+	greedy_plane :: proc(
+		quads: ^[dynamic; w.CHUNK_SIZE * w.CHUNK_SIZE / 2]Quad,
+		plane: [w.CHUNK_SIZE]u32,
+	) {
+		plane := plane
+		// go trough each row and grow
+		for &row, i in plane {
+			if row == 0 do continue
+			// while we still have possible rects on the row
+			for row != 0 {
+				// find the first set bit, our rect starts here
+				first_bit := intrinsics.count_trailing_zeros(row)
+				// how many ones come after our first bit is our width
+				width := intrinsics.count_trailing_ones(row >> first_bit)
+				height := 1
+				// a mask to check if we can grow
+				mask := u32(((u64(1) << u64(width)) - 1) << u64(first_bit))
+				for j in i + 1 ..< len(plane) {
+					if plane[j] & mask == mask {
+						height += 1
+					} else {
+						// stop growing when we cant
+						break
+					}
+				}
+				// clear all set rects
+				for y in i ..< i + height do plane[y] &= ~mask
+				// emit quad
+				append(
+					quads,
+					Quad{size = {i32(width), i32(height)}, start = {i32(first_bit), i32(i)}},
+				)
+			}
+		}
+	}
+
+	// default is X
+	// X directions: map (slice, start.x, start.y).
+	// Y directions: map (start.x, slice, start.y).
+	// Z directions: map (start.x, start.y, slice).
+	quad_position :: proc(axis: int, slice: i32, start: [2]i32) -> (pos: [3]i32) {
+		switch axis {
+		case 0:
+			pos = {slice, start.x, start.y}
+		case 1:
+			pos = {start.x, slice, start.y}
+		case 2:
+			pos = {start.x, start.y, slice}
+		}
+
+		return
+
+	}
+
+	// for each plane, call greedy quad and add faces for resulting quads
+	// we do
+	quads: [dynamic; w.CHUNK_SIZE * w.CHUNK_SIZE / 2]Quad
+	directions := [3][2]u.Direction{{.NegX, .PosX}, {.NegY, .PosY}, {.NegZ, .PosZ}}
+	for axis in 0 ..< 3 {
+		dir_neg := directions[axis][0]
+		dir_pos := directions[axis][1]
+		for slice in 0 ..< i32(w.CHUNK_SIZE) {
+			clear(&quads)
+			neg_plane := vp[dir_neg][slice]
+			greedy_plane(&quads, neg_plane)
+			for quad in quads {
+				add_face(md, quad_position(axis, slice, quad.start), dir_neg, quad.size)
+			}
+
+			clear(&quads)
+			pos_plane := vp[dir_pos][slice]
+			greedy_plane(&quads, pos_plane)
+			for quad in quads {
+				add_face(md, quad_position(axis, slice, quad.start), dir_pos, quad.size)
+			}
+		}
+	}
+
+	for f, dir in md.faces {
+		md.counts[dir] = u32(len(f))
 	}
 }
 
+
 @(private = "file")
-add_face :: #force_inline proc(md: ^Mesh_Data, pos: u.Vec3i, fd: u.Direction, type: u8) {
-	append(&md.faces, face_make(pos, fd, type))
+add_face :: #force_inline proc(
+	md: ^Mesh_Data,
+	pos: u.Vec3i,
+	fd: u.Direction,
+	size: u.Vec2i,
+	type: u8 = 2,
+) {
+	size := size
+	// match the shader's axis_u/axis_v for these directions
+	if fd == .NegX || fd == .PosY || fd == .NegZ {
+		size = {size.y, size.x}
+	}
+	append(&md.faces[fd], face_make(pos, size, type))
 }
 
-Meshed_Chunk :: struct {
-	md:              Mesh_Data,
+Chunk_Meshed :: struct {
+	counts:          [u.Direction]u32,
+	faces:           []Face,
 	coord:           u.Vec3i,
 	meshed_revision: u32,
 }
 
-mesh_chunks :: proc(
-	world: ^w.World,
-	thread_pool: ^thread.Pool,
-	stats: ^s.Chunk_Mesher_Stats,
-) -> []Meshed_Chunk {
-	chunks_to_mesh := make([dynamic]Meshable_Chunk, 0, len(world.chunks), context.temp_allocator)
-	meshed_chunks := make([dynamic]Meshed_Chunk, 0, len(chunks_to_mesh))
+Task :: struct {
+	job:   ^Mesh_Job,
+	chunk: ^w.Chunk,
+}
 
+Chunk_Mesher :: struct($N: u32) {
+	threads:   [N]^thread.Thread,
+	td:        Thread_Data,
+	in_flight: u32,
+	buried:    [dynamic]Chunk_Meshed,
+	tasks:     [dynamic]Task,
+}
+
+Thread_Data :: struct {
+	to_mesh:   chan.Chan(^Mesh_Job),
+	meshed:    chan.Chan(Chunk_Meshed),
+	allocator: runtime.Allocator,
+}
+
+chunk_mesher_init :: proc(cm: ^Chunk_Mesher($N)) {
+	cm.buried = make([dynamic]Chunk_Meshed)
+	cm.tasks = make([dynamic]Task)
+	cm.td.to_mesh, _ = chan.create_buffered(chan.Chan(^Mesh_Job), 1024, context.allocator)
+	cm.td.meshed, _ = chan.create_buffered(
+		chan.Chan(Chunk_Meshed),
+		MAX_IN_FLIGHT,
+		context.allocator,
+	)
+	cm.td.allocator = context.allocator
+	for &t in cm.threads {
+		t = thread.create(meshing_worker)
+		t.data = &cm.td
+		thread.start(t)
+	}
+}
+
+chunk_mesher_deinit :: proc(cm: ^Chunk_Mesher($N)) {
+	chan.close(cm.td.to_mesh)
+	for &t in cm.threads do thread.destroy(t)
+	for res in chan.try_recv(cm.td.meshed) do delete(res.faces)
+	chan.close(cm.td.meshed)
+	chan.destroy(cm.td.to_mesh)
+	chan.destroy(cm.td.meshed)
+	delete(cm.buried)
+	delete(cm.tasks)
+}
+
+chunk_mesher_update :: proc(cm: ^Chunk_Mesher($N), world: ^w.World, pos: u.Vec3i) {
 	for coord, chunk in world.chunks {
-		if !w.chunk_is_dirty(chunk) do continue
+		if !w.chunk_is_dirty(chunk) || chunk.meshing do continue
 		neighbors := w.world_neighbors_of(world, coord)
 
 		if w.chunk_is_buried(chunk, neighbors) {
+			append(&cm.buried, Chunk_Meshed{coord = coord, meshed_revision = chunk.revision})
 			chunk.meshed_revision = chunk.revision
-			append(&meshed_chunks, Meshed_Chunk{coord = coord, meshed_revision = chunk.revision})
+			continue
+		}
+		append(&cm.tasks, Task{job = mesh_job_make(chunk, neighbors), chunk = chunk})
+	}
+
+	cam_pos := pos
+	slice.sort_by_cmp_with_data(cm.tasks[:], proc(a, b: Task, udata: rawptr) -> slice.Ordering {
+			camera_pos := (^u.Vec3i)(udata)^
+
+			a_to_cam := w.chunk_to_world(a.job.chunk.grid_pos) - camera_pos
+			b_to_cam := w.chunk_to_world(b.job.chunk.grid_pos) - camera_pos
+
+			a_dist_2 := ln.dot(a_to_cam, a_to_cam)
+			b_dist_2 := ln.dot(b_to_cam, b_to_cam)
+
+			if a_dist_2 < b_dist_2 {
+				return .Greater
+			}
+			if a_dist_2 > b_dist_2 {
+				return .Less
+			}
+			return .Equal
+		}, &cam_pos)
+
+	for t in pop_safe(&cm.tasks) {
+		if cm.in_flight < MAX_IN_FLIGHT && chan.try_send(cm.td.to_mesh, t.job) {
+			t.chunk.meshing = true
+			cm.in_flight += 1
+		} else {
+			free(t.job)
+		}
+	}
+}
+
+chunk_mesher_drain :: proc(cm: ^Chunk_Mesher($N), world: ^w.World) -> []Chunk_Meshed {
+	result := make([dynamic]Chunk_Meshed, context.temp_allocator)
+
+	for m in chan.try_recv(cm.td.meshed) {
+		cm.in_flight -= 1
+
+		chunk := w.world_get_chunk_ptr(world, m.coord)
+		if chunk != nil do chunk.meshing = false
+
+		if chunk == nil || chunk.revision != m.meshed_revision {
+			delete(m.faces)
 			continue
 		}
 
-		append(&chunks_to_mesh, Meshable_Chunk{coord = coord, revision = chunk.revision})
+		chunk.meshed_revision = m.meshed_revision
+		append(&result, m)
 	}
 
-	if len(chunks_to_mesh) == 0 do return meshed_chunks[:]
+	append(&result, ..cm.buried[:])
+	clear(&cm.buried)
 
-	fmt.printfln("Chunks to remesh: %d", len(chunks_to_mesh))
-	fmt.printfln("Beginning chunk meshing")
+	return result[:]
+}
 
-	Meshable_Chunk :: struct {
-		coord:    u.Vec3i,
-		revision: u32,
-	}
-
-	Chunk_Task :: struct {
-		chunk_pos: u.Vec3i,
-		revision:  u32,
-		valid:     bool,
-	}
-
-	CHUNKS_PER_BATCH :: 16
-
-	Task_Data :: struct {
-		world: ^w.World,
-		tasks: [dynamic; CHUNKS_PER_BATCH]Chunk_Task,
-		wg:    ^sync.Wait_Group,
-		md:    [CHUNKS_PER_BATCH]Mesh_Data,
-	}
-
-	threads := int(math.ceil(f32(len(chunks_to_mesh)) / CHUNKS_PER_BATCH))
-	task_datas := make([]Task_Data, threads, context.temp_allocator)
-	wg: sync.Wait_Group
-	sync.wait_group_add(&wg, threads)
-
+@(private = "file")
+meshing_worker :: proc(th: ^thread.Thread) {
+	td := (^Thread_Data)(th.data)
+	context.allocator = td.allocator
+	md := mesh_data_new()
+	defer mesh_data_destroy(md)
 	start := time.now()
-
-	chunk_worker :: proc(task: thread.Task) {
-		data := cast(^Task_Data)task.data
-		defer sync.wait_group_done(data.wg)
-
-		for &ct, i in data.tasks {
-			chunk := w.world_get_chunk_ptr(data.world, ct.chunk_pos)
-			if chunk == nil do continue
-
-			mesh_chunk(chunk, w.world_neighbors_of(data.world, ct.chunk_pos), &data.md[i])
-			ct.valid = len(data.md[i].faces) != 0
-		}
+	for job in chan.recv(td.to_mesh) {
+		mesh_data_clear(&md)
+		start = time.now()
+		mesh_chunk(job, &md)
+		fmt.println("Meshing chunk took:", time.since(start))
+		chan.send(
+			td.meshed,
+			Chunk_Meshed {
+				counts = md.counts,
+				faces = mesh_data_get_faces(&md),
+				coord = job.chunk.grid_pos,
+				meshed_revision = job.chunk.revision,
+			},
+		)
+		free(job)
 	}
-
-	for i in 0 ..< threads {
-		td := &task_datas[i]
-		start_idx := i * CHUNKS_PER_BATCH
-		end_idx := min(start_idx + CHUNKS_PER_BATCH, len(chunks_to_mesh))
-		for j in start_idx ..< end_idx {
-			c := chunks_to_mesh[j]
-			append(&td.tasks, Chunk_Task{revision = c.revision, chunk_pos = c.coord})
-		}
-		td.world = world
-		td.wg = &wg
-		for k in 0 ..< len(td.tasks) do td.md[k] = mesh_data_new()
-
-		thread.pool_add_task(thread_pool, runtime.nil_allocator(), chunk_worker, td, i)
-	}
-
-	sync.wait_group_wait(&wg)
-	fmt.printfln("Chunk meshing took: %v", time.since(start))
-
-	for _ in thread.pool_pop_done(thread_pool) {}
-
-	for &td in task_datas do for ct, i in td.tasks {
-		md := td.md[i]
-		chunk := w.world_get_chunk_ptr(world, ct.chunk_pos)
-
-		// Decision point in one place
-		if chunk == nil || chunk.revision != ct.revision || !ct.valid {
-			mesh_data_destroy(md)
-			continue
-		}
-
-		chunk.meshed_revision = ct.revision
-		append(&meshed_chunks, Meshed_Chunk {
-			md              = md, // transfer ownership
-			coord           = ct.chunk_pos,
-			meshed_revision = ct.revision,
-		})
-	}
-
-	return meshed_chunks[:]
 }

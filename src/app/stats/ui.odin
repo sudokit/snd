@@ -36,19 +36,19 @@ stats_draw :: proc(s: Stats) {
 				im.LabelTextUnformatted(fmt.ctprintf("%d", val), text)
 			case ^runtime.Type_Info_Float:
 				val := (^f32)(ptr)^
-				fmt_str := "%.3f"
-				if mem_field := get_field_string(
+				val_fmt := fmt.ctprintf("%.3f", val)
+				if mem_field := reflect.struct_tag_get(
 					reflect.Struct_Tag(stat_struct.tags[i]),
 					"mem",
-					"",
 				); mem_field != "" {
 					switch mem_field {
 					case "MiB":
-						val = val / 1024 / 1024
+						val_fmt = fmt.ctprint("%.3f MiB", val / 1024 / 1024)
+					case "auto":
+						val_fmt = format_bytes(u64(val))
 					}
-					fmt_str = "%.0f MiB"
 				}
-				im.LabelTextUnformatted(fmt.ctprintf(fmt_str, val), text)
+				im.LabelTextUnformatted(val_fmt, text)
 			case ^runtime.Type_Info_Array:
 				if v.count == 3 && v.count == 2 {
 					#partial switch _ in v.elem.variant {
@@ -74,5 +74,20 @@ stats_draw :: proc(s: Stats) {
 				}
 			}
 		}
+	}
+}
+
+@(private = "file")
+format_bytes :: proc(bytes: u64) -> cstring {
+	val := f64(bytes)
+
+	if val >= 1024 * 1024 * 1024 {
+		return fmt.ctprintf("%.2f GiB", val / (1024 * 1024 * 1024))
+	} else if val >= 1024 * 1024 {
+		return fmt.ctprintf("%.2f MiB", val / (1024 * 1024))
+	} else if val >= 1024 {
+		return fmt.ctprintf("%.2f KiB", val / 1024)
+	} else {
+		return fmt.ctprintf("%d B", bytes)
 	}
 }

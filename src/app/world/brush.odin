@@ -4,6 +4,8 @@ import "core:math"
 
 import u "../../utils"
 
+// TODO: brush malloc invalid next size crash
+
 Brush_Sphere :: struct {
 	center: u.Vec3i,
 	radius: i32,
@@ -50,7 +52,7 @@ world_brush :: proc(w: ^World, shape: $S, solid: bool, type: Voxel_Type = .Grass
 		base := chunk_to_world(cp)
 		c: ^Chunk // fetched on the first row that hits this chunk
 		any_changed := false
-		faces: bit_set[Neighbor_Dir]
+		faces: bit_set[u.Direction]
 
 		for z in max(lo.z - base.z, 0) ..= min(hi.z - base.z, CHUNK_MASK) {
 			for y in max(lo.y - base.y, 0) ..= min(hi.y - base.y, CHUNK_MASK) {
@@ -70,16 +72,16 @@ world_brush :: proc(w: ^World, shape: $S, solid: bool, type: Voxel_Type = .Grass
 				if changed == 0 do continue
 				any_changed = true
 
-				if changed & 1 != 0 do faces += {.Left}
-				if changed >> 63 != 0 do faces += {.Right}
-				if y == 0 do faces += {.Down}
-				if y == CHUNK_MASK do faces += {.Up}
-				if z == 0 do faces += {.Backward}
-				if z == CHUNK_MASK do faces += {.Forward}
+				if changed & 1 != 0 do faces += {.NegX}
+				if changed >> CHUNK_MASK != 0 do faces += {.PosX}
+				if y == 0 do faces += {.NegY}
+				if y == CHUNK_MASK do faces += {.PosY}
+				if z == 0 do faces += {.NegZ}
+				if z == CHUNK_MASK do faces += {.PosZ}
 			}
 		}
 
 		if any_changed do c.revision += 1
-		for d in faces do mark_dirty(w, cp + neighbor_dir_vec(d))
+		for d in faces do mark_dirty(w, cp + u.Vec3i(u.direction_map[d]))
 	}
 }

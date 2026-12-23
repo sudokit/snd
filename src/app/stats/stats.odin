@@ -24,7 +24,7 @@ Renderer_Stats :: struct {
 	drawn_chunk_meshes:   i32,
 	freeable_items:       i32,
 	uploaded_meshes:      i32,
-	chunks_mem_allocated: f32 `mem:"MiB"`,
+	chunks_mem_allocated: f32 `mem:"auto"`,
 	draw_calls:           i32,
 }
 

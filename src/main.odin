@@ -52,6 +52,7 @@ main :: proc() {
 		current := time.tick_now()
 		app.app_frame(f32(time.duration_seconds(time.tick_diff(prev, current)))) or_break
 		prev = current
+		free_all(context.temp_allocator)
 	}
 }
 

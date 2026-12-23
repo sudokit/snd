@@ -3,8 +3,6 @@ package world
 import u "../../utils"
 import s "../stats"
 
-// TODO: cull empty chunks
-
 World :: struct {
 	chunks:               map[u.Vec3i]^Chunk,
 	last_chunk:           ^Chunk,
@@ -27,13 +25,14 @@ world_destroy :: proc(w: ^World) {
 
 world_cull_empty :: proc(w: ^World) {
 	for cp, c in w.chunks {
-		if c.solid_count != 0 do continue
+		if c.solid_count != 0 || c.meshing do continue
 		for n in world_neighbors_of(w, cp) {
 			if n == nil do continue
 			n.revision += 1
 		}
 		free(c)
 		delete_key(&w.chunks, cp)
+		if w.last_chunk == c do w.last_chunk = nil
 		w.stats.chunks -= 1
 	}
 }
@@ -85,8 +84,8 @@ world_get_or_create_chunk :: proc(w: ^World, cp: u.Vec3i) -> ^Chunk {
 }
 
 world_get_voxel :: proc(w: ^World, pos: u.Vec3i) -> bool {
-	if !world_in_bounds(w, pos) do return false
 	cp, lp := split_pos(pos)
+	if !world_in_bounds(w, cp) do return false
 	c := world_get_chunk_ptr(w, cp)
 	if c == nil do return false
 	return chunk_get_voxel_unchecked(c, lp)
@@ -115,60 +114,15 @@ split_pos :: #force_inline proc(pos: u.Vec3i) -> (cp, lp: u.Vec3i) {
 	return
 }
 
-Neighbor_Dir :: enum {
-	Up,
-	Down,
-	Left,
-	Right,
-	Forward,
-	Backward,
-}
-
-neighbor_dir_vec :: proc(d: Neighbor_Dir) -> u.Vec3i {
-	switch d {
-	case .Up:
-		return {0, 1, 0}
-	case .Down:
-		return {0, -1, 0}
-	case .Left:
-		return {-1, 0, 0}
-	case .Right:
-		return {1, 0, 0}
-	case .Forward:
-		return {0, 0, 1}
-	case .Backward:
-		return {0, 0, -1}
-	}
-	unreachable()
-}
-
-neighbor_dir_opposite :: proc(d: Neighbor_Dir) -> Neighbor_Dir {
-	switch d {
-	case .Left:
-		return .Right
-	case .Right:
-		return .Left
-	case .Down:
-		return .Up
-	case .Up:
-		return .Down
-	case .Forward:
-		return .Backward
-	case .Backward:
-		return .Forward
-	}
-	unreachable()
-}
-
-world_neighbors_of :: #force_inline proc(w: ^World, pos: u.Vec3i) -> [Neighbor_Dir]^Chunk {
+world_neighbors_of :: #force_inline proc(w: ^World, pos: u.Vec3i) -> [Chunk_Neighbor]^Chunk {
 	if !world_in_bounds(w, pos) do return {}
 	return {
-		.Up = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Up)),
-		.Down = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Down)),
-		.Left = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Left)),
-		.Right = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Right)),
-		.Forward = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Forward)),
-		.Backward = world_get_chunk_ptr(w, pos + neighbor_dir_vec(.Backward)),
+		.Up = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.PosY])),
+		.Down = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.NegY])),
+		.Left = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.NegX])),
+		.Right = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.PosX])),
+		.Forward = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.PosZ])),
+		.Backward = world_get_chunk_ptr(w, pos + u.Vec3i(u.direction_map[.NegZ])),
 	}
 }
 

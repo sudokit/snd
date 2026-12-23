@@ -7,6 +7,8 @@ import "core:math"
 import ln "core:math/linalg"
 import "core:math/rand"
 import "core:os"
+import "core:reflect"
+import "core:strings"
 import "core:thread"
 import "core:time"
 
@@ -43,6 +45,7 @@ App :: struct {
 	camera:         struct {
 		using camera: u.Camera,
 		mouse_locked: bool,
+		ignore_next:  bool,
 	},
 	desc_pool:      gpu.Descriptor_Pool,
 	depth:          struct {
@@ -58,6 +61,7 @@ App :: struct {
 	thread_pool:    thread.Pool,
 	app_stats:      s.App_Stats,
 	color_palette:  gpu.slice_t(u.Vec3),
+	chunk_mesher:   m.Chunk_Mesher(3),
 }
 
 ga: ^App
@@ -162,9 +166,9 @@ app_init :: proc() -> bool {
 	thread.pool_start(&ga.thread_pool)
 
 	ga.world = w.world_new()
-	g := w.worldgen_default(1337)
-	WORLD_SIZE :: 2
-	DEPTH :: 0
+	g := w.worldgen_default(u32(time.read_cycle_counter()))
+	WORLD_SIZE :: 16
+	DEPTH :: 1
 	w.worldgen_area(
 		g,
 		&ga.world,
@@ -173,11 +177,15 @@ app_init :: proc() -> bool {
 		{WORLD_SIZE, DEPTH, WORLD_SIZE},
 	)
 
-	// chunk := w.world_get_or_create_chunk(&ga.world, 0)
 	// w.chunk_set_voxel(chunk, 0, true)
+	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, 0), true, .Sand)
+	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {0, 1, 0}), true, .Sand)
+	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {1, 0, 0}), true, .Sand)
 	ga.renderer = r.renderer_new(&ga.graphics.frame.semaphore)
 
 	ga.color_palette = w.upload_colors(&arena)
+
+	m.chunk_mesher_init(&ga.chunk_mesher)
 
 	return true
 }
@@ -186,6 +194,7 @@ app_deinit :: proc() {
 	w.world_destroy(&ga.world)
 	thread.pool_finish(&ga.thread_pool)
 	thread.pool_destroy(&ga.thread_pool)
+	m.chunk_mesher_deinit(&ga.chunk_mesher)
 
 	gpu.wait_idle()
 
@@ -222,17 +231,15 @@ app_frame :: proc(dt: f32) -> bool {
 	}
 
 	w.world_cull_empty(&ga.world)
-	cm_stats: s.Chunk_Mesher_Stats
-	meshed_chunks := m.mesh_chunks(&ga.world, &ga.thread_pool, &cm_stats)
-	defer delete(meshed_chunks)
+	m.chunk_mesher_update(&ga.chunk_mesher, &ga.world, cast(u.Vec3i)ga.camera.pos)
+	meshed_chunks := m.chunk_mesher_drain(&ga.chunk_mesher, &ga.world)
 
+	r.renderer_update(&ga.renderer, meshed_chunks, ga.graphics.frame.next)
 	r.renderer_upload(&ga.renderer, &gfx.gfx_get_frame_data(&ga.graphics).arena)
 	r.renderer_remove_missing(&ga.renderer, &ga.world, ga.graphics.frame.next)
-	r.renderer_update(&ga.renderer, meshed_chunks, ga.graphics.frame.next)
-	r.renderer_free_list(&ga.renderer)
 
-	keys := sdl.GetKeyboardState(nil)
 	if ga.camera.mouse_locked {
+		keys := sdl.GetKeyboardState(nil)
 		dir: u.Vec3
 		if keys[sdl.Scancode.W] do dir += u.direction_map[.PosZ]
 		if keys[sdl.Scancode.A] do dir += u.direction_map[.NegX]
@@ -241,9 +248,6 @@ app_frame :: proc(dt: f32) -> bool {
 		if keys[sdl.Scancode.SPACE] do dir += u.direction_map[.PosY]
 		if keys[sdl.Scancode.LCTRL] do dir += u.direction_map[.NegY]
 		u.camera_process_movement(&ga.camera, dir, dt, keys[sdl.Scancode.LSHIFT])
-
-		x, y := get_mouse_pos()
-		u.camera_process_mouse(&ga.camera.camera, {x, y})
 	}
 	vp := u.camera_get_view_proj(&ga.camera)
 	u.camera_update_frustum(&ga.camera, vp)
@@ -262,18 +266,38 @@ app_frame :: proc(dt: f32) -> bool {
 		return true
 	}
 
-	@(static) erode := false
-	@(static) radius: i32 = 5
-	if erode {
-		w.world_brush(
-			&ga.world,
-			w.Brush_Sphere{center = cast(u.Vec3i)ga.camera.pos, radius = radius},
-			false,
-		)
+	@(static) erode := true
+	@(static) radius: i32 = 0
+	@(static) selected_draw_mode := gpu.Polygon_Mode.Fill
+	Brush_Shape :: enum {
+		Box,
+		Sphere,
+	}
+	@(static) selected_brush_shape := Brush_Shape.Sphere
+	@(static) selected_voxel_type := w.Voxel_Type.Sand
+
+	pos := cast(u.Vec3i)ga.camera.pos
+	if radius != 0 {
+		switch selected_brush_shape {
+		case .Box:
+			w.world_brush(
+				&ga.world,
+				w.Brush_Box{min = pos - radius, max = pos + radius},
+				!erode,
+				selected_voxel_type,
+			)
+		case .Sphere:
+			w.world_brush(
+				&ga.world,
+				w.Brush_Sphere{center = pos, radius = radius},
+				!erode,
+				selected_voxel_type,
+			)
+		}
 	}
 
 	ui.ui_new_frame()
-	if im.Begin("Hello, World") {
+	if im.Begin("Info") {
 		if im.BeginTabBar("#_tab_bar") {
 			if im.BeginTabItem("Camera") {
 				defer im.EndTabItem()
@@ -284,13 +308,6 @@ app_frame :: proc(dt: f32) -> bool {
 				im.InputFloat("Camera pitch", &ga.camera.pitch)
 			}
 
-			if im.BeginTabItem("Gadgets") {
-				defer im.EndTabItem()
-
-				im.Checkbox("Erode", &erode)
-				im.SliderInt("Radius", &radius, 1, 250)
-			}
-
 			if im.BeginTabItem("Stats") {
 				defer im.EndTabItem()
 
@@ -298,10 +315,32 @@ app_frame :: proc(dt: f32) -> bool {
 					{
 						render_stats = ga.renderer.stats,
 						app = ga.app_stats,
-						cm_stats = cm_stats,
+						cm_stats = {},
 						world_stats = ga.world.stats,
 					},
 				)
+			}
+		}
+		im.EndTabBar()
+
+	}
+	im.End()
+
+	if im.Begin("Settings") {
+		if im.BeginTabBar("#_tab_bar") {
+			if im.BeginTabItem("Renderer") {
+				defer im.EndTabItem()
+				ui.combobox("Draw mode", &selected_draw_mode)
+			}
+
+			if im.BeginTabItem("Brush") {
+				defer im.EndTabItem()
+				im.Checkbox("Erode", &erode)
+				im.SliderInt("Radius", &radius, 0, 250)
+				ui.combobox("Brush shape", &selected_brush_shape)
+				if !erode {
+					ui.combobox("Voxel type", &selected_voxel_type)
+				}
 			}
 		}
 		im.EndTabBar()
@@ -357,7 +396,10 @@ app_frame :: proc(dt: f32) -> bool {
 			break renderer
 		}
 
-		gpu.cmd_set_raster_state(f.cmd_buf, {cull_mode = .Cull_CW, topology = .Triangle_Strip})
+		gpu.cmd_set_raster_state(
+			f.cmd_buf,
+			{cull_mode = .Cull_CW, topology = .Triangle_Strip, polygon_mode = selected_draw_mode},
+		)
 		gpu.cmd_set_shaders(f.cmd_buf, s.gpu_shaders[.Vertex], s.gpu_shaders[.Fragment])
 		r.renderer_draw(
 			&ga.renderer,
@@ -376,6 +418,20 @@ app_frame :: proc(dt: f32) -> bool {
 	return true
 }
 
+lock_mouse :: proc() {
+	ga.camera.mouse_locked = true
+	sdl.FlushEvent(.MOUSE_MOTION)
+	_ = sdl.SetWindowRelativeMouseMode(ga.window, true)
+	ga.camera.ignore_next = false
+
+}
+
+unlock_mouse :: proc() {
+	ga.camera.mouse_locked = false
+	_ = sdl.SetWindowRelativeMouseMode(ga.window, false)
+	sdl.FlushEvent(.MOUSE_MOTION)
+}
+
 handle_window_events :: proc(win: ^sdl.Window) -> (proceed: bool) {
 	ev: sdl.Event
 	proceed = true
@@ -384,22 +440,26 @@ handle_window_events :: proc(win: ^sdl.Window) -> (proceed: bool) {
 		#partial switch ev.type {
 		case .QUIT:
 			proceed = false
-
 		case .MOUSE_BUTTON_DOWN:
 			if ev.button.button & u8(sdl.MouseButtonFlag.LEFT) == 0 && !ui.ui_wants_mouse() {
-				ga.camera.mouse_locked = true
-				_ = sdl.SetWindowRelativeMouseMode(ga.window, true)
+				lock_mouse()
 			}
+		case .MOUSE_MOTION:
+			if !ga.camera.mouse_locked do break
+			if ga.camera.ignore_next {
+				ga.camera.ignore_next = false
+				continue
+			}
+			u.camera_process_mouse(&ga.camera, {ev.motion.xrel, ev.motion.yrel})
 		case .WINDOW_FOCUS_LOST:
-			ga.camera.mouse_locked = false
-			_ = sdl.SetWindowRelativeMouseMode(ga.window, false)
+			unlock_mouse()
+
 		case .KEY_DOWN:
 			#partial switch ev.key.scancode {
 			case .Q:
 				proceed = false
 			case .ESCAPE:
-				ga.camera.mouse_locked = false
-				_ = sdl.SetWindowRelativeMouseMode(ga.window, false)
+				unlock_mouse()
 			}
 		}
 	}
