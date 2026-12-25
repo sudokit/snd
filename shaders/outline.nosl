@@ -1,0 +1,32 @@
+COLOR :: #inout(f32x4, 0)
+
+Data :: struct {
+	vp: f32x4x4,
+	color: f32x3,
+	pos: f32x3,
+	size: f32,
+	verts: [^]f32x3,
+}
+
+VS_Out :: struct {
+	pos: f32x4 | SV_Position,
+	color: f32x4 | COLOR,
+}
+
+vert :: proc "vertex" (vid: u32 | SV_Vertex, data: ^Data | SV_Data) -> (out: VS_Out) {
+	GROW :: 0.005
+	expanded_vert := (data.verts[vid] - 0.5) * (data.size + 2 * GROW) + 0.5 * data.size
+	out.pos = data.vp * f32x4(data.pos + expanded_vert, 1)
+	out.color = f32x4(data.color, 1)
+	return out
+}
+
+frag :: proc "fragment" (input: VS_Out) -> (out: f32x4 | SV_Target) {
+	out = input.color
+	return
+}
+
+pip :: pipeline {
+	vertex = vert,
+	fragment = frag,
+}

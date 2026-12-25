@@ -1,9 +1,10 @@
 package utils
 
+import "base:intrinsics"
 import ln "core:math/linalg"
 
-AABBi :: struct {
-	min, max: Vec3i,
+AABB :: struct($T: typeid) where intrinsics.type_is_numeric(T) {
+	min, max: [3]T,
 }
 
 Plane :: struct {
@@ -15,7 +16,7 @@ Frustum :: struct {
 	planes: [6]Plane,
 }
 
-frustum_intersects :: proc(f: Frustum, box: AABBi) -> bool {
+frustum_intersects :: proc(f: Frustum, box: AABB($T)) -> bool {
 	for p in f.planes {
 		positive := Vec3 {
 			f32(box.max.x if p.normal.x >= 0 else box.min.x),

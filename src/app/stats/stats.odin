@@ -3,10 +3,11 @@ package stats
 import u "../../utils"
 
 Stats :: struct {
-	app:          App_Stats,
-	render_stats: Renderer_Stats,
-	cm_stats:     Chunk_Mesher_Stats,
-	world_stats:  World_Stats,
+	app:                App_Stats,
+	chunk_render_stats: Chunk_Renderer_Stats,
+	debug_render_stats: Debug_Renderer_Stats,
+	cm_stats:           Chunk_Mesher_Stats,
+	world_stats:        World_Stats,
 }
 
 @(private)
@@ -18,15 +19,25 @@ App_Stats :: struct {
 	past_fps, past_dt:       Rolling_Stats(ROLLING_WINDOW_SIZE),
 }
 
-Renderer_Stats :: struct {
-	faces:                i32,
-	chunk_meshes:         i32,
-	drawn_chunk_meshes:   i32,
-	freeable_items:       i32,
-	uploaded_meshes:      i32,
-	chunks_mem_allocated: f32 `mem:"auto"`,
-	chunks_mem_used:      f32 `mem:"auto"`,
-	draw_calls:           i32,
+Render_Stats :: struct {
+	mem_allocated: f32 `mem:"auto"`,
+	mem_used:      f32 `mem:"auto"`,
+	draw_calls:    i32,
+}
+
+Chunk_Renderer_Stats :: struct {
+	faces:              i32,
+	chunk_meshes:       i32,
+	drawn_chunk_meshes: i32,
+	freeable_items:     i32,
+	uploaded_meshes:    i32,
+	using _:            Render_Stats,
+}
+
+Debug_Renderer_Stats :: struct {
+	lines:     i32,
+	lines_cap: i32,
+	using _:   Render_Stats,
 }
 
 Chunk_Mesher_Stats :: struct {}

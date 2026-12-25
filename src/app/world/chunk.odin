@@ -26,7 +26,7 @@ Chunk :: struct {
 	grid_pos:        u.Vec3i,
 	revision:        u32,
 	meshed_revision: u32,
-	aabb:            u.AABBi,
+	aabb:            u.AABB(i32),
 	meshing:         bool,
 }
 
@@ -147,7 +147,7 @@ chunk_is_buried :: proc(c: ^Chunk, n: [Chunk_Neighbor]^Chunk) -> bool {
 	return true
 }
 
-chunk_aabb :: #force_inline proc(cp: u.Vec3i) -> u.AABBi {
+chunk_aabb :: #force_inline proc(cp: u.Vec3i) -> u.AABB(i32) {
 	return {min = cp * CHUNK_SIZE, max = (cp + 1) * CHUNK_SIZE}
 }
 

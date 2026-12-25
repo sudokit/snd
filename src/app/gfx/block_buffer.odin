@@ -53,8 +53,10 @@ block_buffer_init :: proc(bf: ^Block_Buffer($SIZE, $T)) {
 }
 
 block_buffer_deinit :: proc(bf: ^Block_Buffer($SIZE, $T)) {
-	for b := bf.head; b != nil; b = b.next {
+	for b := bf.head; b != nil; {
+		next := b.next
 		free(b)
+		b = next
 	}
 	gpu.mem_free(bf.data)
 }
@@ -76,7 +78,7 @@ block_buffer_alloc :: proc(
 
 	for b := bf.head; b != nil; b = b.next {
 		if !b.free do continue
-		switch true {
+		switch {
 		case b.size == items:
 			b.free = false
 			bf.items_free -= items

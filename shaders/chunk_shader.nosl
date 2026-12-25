@@ -1,11 +1,11 @@
 COLOR :: #inout(f32x4, 0)
 
 Data :: struct {
-	faces: [^]u32,
-	palette: [^]f32x3,
 	vp: f32x4x4,
 	chunk_pos: f32x3,
 	face_dir: u32,
+	faces: [^]u32,
+	palette: [^]f32x3,
 }
 
 VS_Out :: struct {
@@ -94,7 +94,7 @@ vert :: proc "vertex" (vid: u32 | SV_Vertex, inst: u32 | SV_Instance, data: ^Dat
     lighting := ao * (0.1 + sun * 0.8)
     color := data.palette[palette_idx]
 
-    out.color = f32x4((normal * 0.5 + 0.5)* lighting, 1)
+    out.color = f32x4((normal * 0.5 + 0.5) * lighting, 1)
 
     return out
 }

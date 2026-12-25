@@ -16,7 +16,8 @@ import w "../world"
 // and replaced blocks are only returned once the GPU is done with them.
 
 // TODO: make it more explicit which chunks to delete
-// TODO: do we need renderer to remove missing chunk meshes?
+// TODO: indirect
+// One indirect draw command buffer (one indirect draw command or idc per chunk, so according to that, need to shrink/grow). Computer shader run per chunk mesh and computes if the chunk mesh should be rendered via frustum and side rendering (so needs cam pos + cam frustum via push constants as well as chunk side counts per chunk mesh. so i need to add one idc per chunk mesh face dir faces) and constructs a idc adding chunk pos and index to first face in the global face buffer and assigns it at the current count (atomic load) and increments count via atomic add. Then one indirect multi draw where each indirect draw instance count is how many faces drawn and vertex count per idc is 4
 Chunk_Mesh :: struct {
 	faces:          gfx.Allocation(m.Face), // capacity, may exceed used_faces
 	used_faces:     u32,
@@ -32,47 +33,65 @@ Chunk_Mesh_Upload :: struct {
 	meshed_revision: u32,
 }
 
-Free_Item :: struct #all_or_none {
+Chunk_Mehs_Free_Item :: struct #all_or_none {
 	allocation: gfx.Allocation(m.Face),
 	frame_idx:  u64, // safe to free once frame_sem reaches this
 }
 
 // 4 MB worth of VRAM for quads
 @(private)
-RENDERER_QUADS_ALLOCATED :: (mem.Megabyte * 4) / size_of(m.Face)
+RENDERER_QUADS_ALLOCATED :: (mem.Megabyte * 64) / size_of(m.Face)
 
 @(private = "file")
 MIN_MESH_CAPACITY :: 64
 
-Renderer :: struct {
-	meshes:        map[u.Vec3i]Chunk_Mesh,
-	meshes_buffer: gfx.Block_Buffer(RENDERER_QUADS_ALLOCATED, m.Face),
-	uploads:       [dynamic]Chunk_Mesh_Upload, // at most one per chunk
-	free_list:     [dynamic]Free_Item,
-	frame_sem:     gpu.Semaphore,
-	stats:         s.Renderer_Stats,
+Chunk_Indirect_Command :: struct {
+	using _: gpu.Draw_Indirect_Command,
 }
 
-renderer_init :: proc(r: ^Renderer, frame_sem: gpu.Semaphore) {
+Chunk_Renderer :: struct {
+	meshes:              map[u.Vec3i]Chunk_Mesh,
+	meshes_buffer:       gfx.Block_Buffer(RENDERER_QUADS_ALLOCATED, m.Face),
+	uploads:             [dynamic]Chunk_Mesh_Upload, // at most one per chunk
+	free_list:           [dynamic]Chunk_Mehs_Free_Item,
+	frame_sem:           gpu.Semaphore,
+	stats:               s.Chunk_Renderer_Stats,
+	shader:              ^gfx.Shader_Graphics,
+	indirect_cmd_buffer: gpu.slice_t(Chunk_Indirect_Command),
+	indirect_cmd_count:  gpu.ptr_t(u32),
+}
+
+chunk_renderer_init :: proc(
+	r: ^Chunk_Renderer,
+	ss: ^gfx.Shader_Session,
+	frame_sem: gpu.Semaphore,
+) {
 	r.meshes = make(map[u.Vec3i]Chunk_Mesh)
 	r.uploads = make([dynamic]Chunk_Mesh_Upload)
-	r.free_list = make([dynamic]Free_Item)
+	r.free_list = make([dynamic]Chunk_Mehs_Free_Item)
 	gfx.block_buffer_init(&r.meshes_buffer)
-	r.stats.chunks_mem_allocated = RENDERER_QUADS_ALLOCATED * size_of(m.Face)
+	r.stats.mem_allocated = RENDERER_QUADS_ALLOCATED * size_of(m.Face)
 	r.frame_sem = frame_sem
+
+	r.shader = gfx.shaders_register_graphics(ss, "chunk", "chunk_shader.nosl", "pip")
+
+	r.indirect_cmd_count = gpu.mem_alloc(u32, .GPU)
 }
 
-renderer_deinit :: proc(r: ^Renderer) {
-	renderer_free_list(r, true)
+chunk_renderer_deinit :: proc(r: ^Chunk_Renderer) {
+	chunk_renderer_free_list(r, true)
 	for up in r.uploads do delete(up.faces)
 	delete(r.free_list)
 	delete(r.uploads)
 	delete(r.meshes)
 	gfx.block_buffer_deinit(&r.meshes_buffer)
+
+	gpu.mem_free(r.indirect_cmd_count)
+	gpu.mem_free(r.indirect_cmd_buffer)
 }
 
 // Queue uploads for freshly meshed chunks. Takes ownership of their faces.
-renderer_update :: proc(r: ^Renderer, meshed_chunks: []m.Chunk_Meshed) {
+chunk_renderer_update :: proc(r: ^Chunk_Renderer, meshed_chunks: []m.Chunk_Meshed) {
 	for &chunk in meshed_chunks {
 		defer chunk.faces = nil
 
@@ -94,8 +113,8 @@ renderer_update :: proc(r: ^Renderer, meshed_chunks: []m.Chunk_Meshed) {
 }
 
 // Copy pending meshes to the GPU. frame_idx is the frame currently being recorded.
-renderer_upload :: proc(r: ^Renderer, arena: ^gpu.Arena, frame_idx: u64) {
-	defer renderer_free_list(r)
+chunk_renderer_upload :: proc(r: ^Chunk_Renderer, arena: ^gpu.Arena, frame_idx: u64) {
+	defer chunk_renderer_free_list(r)
 
 	r.stats.uploaded_meshes = 0
 	if len(r.uploads) == 0 do return
@@ -118,25 +137,55 @@ renderer_upload :: proc(r: ^Renderer, arena: ^gpu.Arena, frame_idx: u64) {
 
 	gpu.cmd_barrier(cmd, .Transfer, .All, {})
 	gpu.queue_submit(.Main, {cmd})
-	r.stats.chunks_mem_used =
-		r.stats.chunks_mem_allocated - f32(r.meshes_buffer.items_free * size_of(m.Face))
+	r.stats.mem_used = r.stats.mem_allocated - f32(r.meshes_buffer.items_free * size_of(m.Face))
 }
 
-// TODO: indirect
-renderer_draw :: proc(
-	r: ^Renderer,
+chunk_renderer_draw :: proc(
+	r: ^Chunk_Renderer,
 	cmd_buf: gpu.Command_Buffer,
 	arena: ^gpu.Arena,
 	world: ^w.World,
 	cam: u.Camera,
 	palette: gpu.slice_t(u.Vec3),
 ) {
+	if len(r.meshes) == 0 do return
+	/*
+	Indirect plan:
+	run a compute shader where each thread gets a chunk, and it generates a indirect draw command for it
+
+	index_count = 0
+	instance_count = chunk mesh faces count
+	first_index = 0
+	vertex_offset = not sure
+	first_instance = not sure
+	Draw_Indexed_Indirect_Command :: struct {
+		index_count:    u32,
+		instance_count: u32,
+		first_index:    u32,
+		vertex_offset:  i32,
+		first_instance: u32,
+	}
+	and then some extra data
+	*/
+
+
+	if r.shader.state != .Compiled {
+		log.warnf("Chunk shader is not compiled/is invalid")
+		return
+	}
+
+	gpu.cmd_set_raster_state(
+		cmd_buf,
+		{cull_mode = .Cull_CW, topology = .Triangle_Strip, polygon_mode = .Fill},
+	)
+	gpu.cmd_set_shaders(cmd_buf, r.shader.gpu_shaders[.Vertex], r.shader.gpu_shaders[.Fragment])
+
 	Data :: struct {
-		faces:    rawptr,
-		palette:  rawptr,
 		vp:       [16]f32,
 		pos:      u.Vec3,
 		face_dir: u32,
+		faces:    rawptr,
+		palette:  rawptr,
 	}
 
 	r.stats.drawn_chunk_meshes = 0
@@ -188,7 +237,7 @@ renderer_draw :: proc(
 }
 
 // Drop meshes and pending uploads for chunks that are no longer in the world.
-renderer_remove_missing :: proc(r: ^Renderer, world: ^w.World, frame_idx: u64) {
+chunk_renderer_remove_missing :: proc(r: ^Chunk_Renderer, world: ^w.World, frame_idx: u64) {
 	// Collect first: the map must not be modified while iterating it.
 	missing := make([dynamic]u.Vec3i, context.temp_allocator)
 	for coord in r.meshes {
@@ -203,7 +252,7 @@ renderer_remove_missing :: proc(r: ^Renderer, world: ^w.World, frame_idx: u64) {
 	}
 }
 
-renderer_free_list :: proc(r: ^Renderer, force := false) {
+chunk_renderer_free_list :: proc(r: ^Chunk_Renderer, force := false) {
 	completed := gpu.semaphore_get_value(r.frame_sem)
 	#reverse for item, i in r.free_list {
 		if force || completed >= item.frame_idx {
@@ -212,11 +261,14 @@ renderer_free_list :: proc(r: ^Renderer, force := false) {
 		}
 	}
 	r.stats.freeable_items = i32(len(r.free_list))
+	r.stats.mem_used = f32(
+		(RENDERER_QUADS_ALLOCATED - r.meshes_buffer.items_free) * size_of(m.Face),
+	)
 }
 
 // A newer mesh for the same chunk replaces the pending one.
 @(private = "file")
-queue_upload :: proc(r: ^Renderer, upload: Chunk_Mesh_Upload) {
+queue_upload :: proc(r: ^Chunk_Renderer, upload: Chunk_Mesh_Upload) {
 	for &pending in r.uploads {
 		if pending.pos != upload.pos do continue
 		delete(pending.faces)
@@ -229,7 +281,7 @@ queue_upload :: proc(r: ^Renderer, upload: Chunk_Mesh_Upload) {
 // Returns false if there was no room, so the upload should be retried.
 @(private = "file")
 apply_mesh_upload :: proc(
-	r: ^Renderer,
+	r: ^Chunk_Renderer,
 	arena: ^gpu.Arena,
 	cmd: gpu.Command_Buffer,
 	up: Chunk_Mesh_Upload,
@@ -286,7 +338,7 @@ apply_mesh_upload :: proc(
 }
 
 @(private = "file")
-remove_mesh :: proc(r: ^Renderer, pos: u.Vec3i, frame_idx: u64) {
+remove_mesh :: proc(r: ^Chunk_Renderer, pos: u.Vec3i, frame_idx: u64) {
 	cm, ok := r.meshes[pos]
 	if !ok do return
 
@@ -297,6 +349,6 @@ remove_mesh :: proc(r: ^Renderer, pos: u.Vec3i, frame_idx: u64) {
 }
 
 @(private = "file")
-queue_free :: proc(r: ^Renderer, alloc: gfx.Allocation(m.Face), frame_idx: u64) {
-	append(&r.free_list, Free_Item{allocation = alloc, frame_idx = frame_idx})
+queue_free :: proc(r: ^Chunk_Renderer, alloc: gfx.Allocation(m.Face), frame_idx: u64) {
+	append(&r.free_list, Chunk_Mehs_Free_Item{allocation = alloc, frame_idx = frame_idx})
 }

@@ -98,16 +98,16 @@ shader_destroy :: proc(shader: ^Shader_Variant) {
 	base.state = .Registered
 }
 
-Shader_Session :: struct($E: typeid) where intrinsics.type_is_enum(E) {
-	shaders:    [E]Shader_Variant,
+Shader_Session :: struct {
+	shaders:    map[string]Shader_Variant,
 	session:    ^nosl.Session,
 	target:     nosl.Target,
 	shader_dir: string,
 }
 
 shaders_get :: #force_inline proc(
-	session: Shader_Session($E),
-	key: E,
+	session: Shader_Session,
+	key: string,
 	$T: typeid,
 ) -> (
 	T,
@@ -119,8 +119,7 @@ shaders_get :: #force_inline proc(
 
 shaders_init :: proc(
 	$S: string,
-	$E: typeid,
-	session: ^Shader_Session(E),
+	session: ^Shader_Session,
 	user_configs: []nosl.User_Config = {},
 ) -> bool {
 	session.shader_dir =
@@ -151,17 +150,20 @@ shaders_init :: proc(
 		session.target.opt,
 		len(user_configs),
 	)
+
+	session.shaders = make(map[string]Shader_Variant)
 	return true
 }
 
-shaders_deinit :: proc(session: ^Shader_Session($E)) {
+shaders_deinit :: proc(session: ^Shader_Session) {
 	log.info("Shutting down shader session")
-	for &shader, key in session.shaders {
+	for key, &shader in session.shaders {
 		if shader == nil do continue
 		log.debugf("Releasing shader slot %v", key)
 		shader_destroy(&shader)
 		shader = nil
 	}
+	delete(session.shaders)
 	delete(session.shader_dir)
 	nosl.destroy_session(session.session)
 	session.session = nil
@@ -169,8 +171,8 @@ shaders_deinit :: proc(session: ^Shader_Session($E)) {
 
 @(private = "file")
 shaders_prepare_slot :: proc(
-	session: ^Shader_Session($E),
-	key: E,
+	session: ^Shader_Session,
+	key: string,
 	path: string,
 	overwrite: bool,
 ) -> bool {
@@ -200,36 +202,42 @@ group_size_valid :: proc(group_size: [3]u32) -> bool {
 }
 
 shaders_register_graphics :: proc(
-	session: ^Shader_Session($E),
-	shader: E,
+	session: ^Shader_Session,
+	shader: string,
 	path, pipeline: string,
 	overwrite := false,
 ) -> (
+	s: ^Shader_Graphics,
 	ok: bool,
-) {
+) #optional_ok {
 	abs_path := get_path(session.shader_dir, path, context.allocator)
 	defer if !ok do delete(abs_path)
-	if !shaders_prepare_slot(session, shader, abs_path, overwrite) do return false
-	session.shaders[shader] = Shader_Graphics {
-		name          = path,
-		abs_path      = abs_path,
-		state         = .Registered,
-		pipeline_name = pipeline,
-	}
+	if !shaders_prepare_slot(session, shader, abs_path, overwrite) do return nil, false
+	g_shader, _ := map_insert(
+		&session.shaders,
+		shader,
+		Shader_Graphics {
+			name = path,
+			abs_path = abs_path,
+			state = .Registered,
+			pipeline_name = pipeline,
+		},
+	)
 	log.infof("Registered graphics shader `%v` ('%s', pipeline '%s')", shader, path, pipeline)
-	return true
+	return &g_shader.(Shader_Graphics), true
 }
 
 shaders_register_compute :: proc(
-	session: ^Shader_Session($E),
-	shader: E,
+	session: ^Shader_Session,
+	shader: string,
 	path: string,
 	group_size: [3]u32,
 	entry := "",
 	overwrite := false,
 ) -> (
+	s: ^Shader_Compute,
 	ok: bool,
-) {
+) #optional_ok {
 	if !group_size_valid(group_size) {
 		log.errorf(
 			"Invalid group size %v for compute shader %v (each axis must be >= 1 and <= %v, total invocations <= %d)",
@@ -238,18 +246,22 @@ shaders_register_compute :: proc(
 			MAX_GROUP_SIZE,
 			MAX_GROUP_INVOCATIONS,
 		)
-		return false
+		return nil, false
 	}
 	abs_path := get_path(session.shader_dir, path, context.allocator)
 	defer if !ok do delete(abs_path)
-	if !shaders_prepare_slot(s, shader, abs_path, overwrite) do return false
-	session.shaders[shader] = Shader_Compute {
-		name        = path,
-		abs_path    = abs_path,
-		state       = .Registered,
-		entry_point = entry,
-		group_size  = group_size,
-	}
+	if !shaders_prepare_slot(session, shader, abs_path, overwrite) do return nil, false
+	g_shader, _ := map_insert(
+		&session.shaders,
+		shader,
+		Shader_Compute {
+			name = path,
+			abs_path = abs_path,
+			state = .Registered,
+			entry_point = entry,
+			group_size = group_size,
+		},
+	)
 	log.infof(
 		"Registered compute shader %v ('%s', entry '%s', group size %v)",
 		shader,
@@ -257,12 +269,12 @@ shaders_register_compute :: proc(
 		entry == "" ? "main" : entry,
 		group_size,
 	)
-	return true
+	return &g_shader.(Shader_Compute), true
 }
 
 shaders_register_module :: proc(
-	session: ^Shader_Session($E),
-	key: E,
+	session: ^Shader_Session,
+	key: string,
 	path: string,
 	overwrite := false,
 ) -> (
@@ -270,13 +282,13 @@ shaders_register_module :: proc(
 ) {
 	abs_path := get_path(session.shader_dir, path, context.allocator)
 	defer if !ok do delete(abs_path)
-	if !shaders_prepare_slot(s, key, abs_path, overwrite) do return false
+	if !shaders_prepare_slot(session, key, abs_path, overwrite) do return false
 	session.shaders[key] = Shader_Module {
 		name     = path,
 		abs_path = abs_path,
 		state    = .Registered,
 	}
-	if !shaders_compile(s, &session.shaders[key]) {
+	if !shaders_compile(session^, &session.shaders[key]) {
 		log.errorf("Failed to load module %v ('%s')", key, path)
 		return false
 	}
@@ -285,7 +297,7 @@ shaders_register_module :: proc(
 }
 
 shaders_module_from_file :: proc(
-	session: Shader_Session($E),
+	session: Shader_Session,
 	path: string,
 	name: string,
 	as_new: bool = false,
@@ -325,7 +337,7 @@ shaders_module_from_file :: proc(
 }
 
 shaders_compile_graphics :: proc(
-	session: Shader_Session($E),
+	session: Shader_Session,
 	shader: ^Shader_Graphics,
 	module: ^nosl.Module,
 ) -> (
@@ -397,7 +409,7 @@ shaders_compile_graphics :: proc(
 }
 
 shaders_compile_compute :: proc(
-	session: Shader_Session($E),
+	session: Shader_Session,
 	shader: ^Shader_Compute,
 	module: ^nosl.Module,
 ) -> bool {
@@ -438,7 +450,7 @@ shaders_compile_compute :: proc(
 
 @(private = "file")
 shaders_compile_with_module :: proc(
-	session: Shader_Session($E),
+	session: Shader_Session,
 	shader: ^Shader_Variant,
 	module: ^nosl.Module,
 ) -> bool {
@@ -461,9 +473,9 @@ shaders_compile_with_module :: proc(
 	return true
 }
 
-shaders_compile_all :: proc(session: ^Shader_Session($E)) -> bool {
+shaders_compile_all :: proc(session: ^Shader_Session) -> bool {
 	shaders: [dynamic; 256]^Shader_Variant
-	for &shader in session.shaders {
+	for _, &shader in session.shaders {
 		if shader_get_base(&shader) == nil do continue
 		append(&shaders, &shader)
 	}
@@ -482,7 +494,7 @@ shaders_compile_all :: proc(session: ^Shader_Session($E)) -> bool {
 	return failed == 0
 }
 
-shaders_compile :: proc(session: Shader_Session($E), shader: ^Shader_Variant) -> bool {
+shaders_compile :: proc(session: Shader_Session, shader: ^Shader_Variant) -> bool {
 	base := shader_get_base(shader)
 	if base == nil || base.abs_path == "" {
 		log.error("Cannot compile: shader is not registered")
@@ -511,7 +523,7 @@ shaders_compile :: proc(session: Shader_Session($E), shader: ^Shader_Variant) ->
 	return true
 }
 
-shaders_reload :: proc(session: Shader_Session($E), shader: ^Shader_Variant) -> bool {
+shaders_reload :: proc(session: Shader_Session, shader: ^Shader_Variant) -> bool {
 	base := shader_get_base(shader)
 	if base == nil || base.state != .Compiled do return false
 	name := base.name

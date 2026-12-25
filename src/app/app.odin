@@ -11,6 +11,7 @@ import "core:reflect"
 import "core:strings"
 import "core:thread"
 import "core:time"
+import "vendor:raylib"
 
 import sdl "vendor:sdl3"
 
@@ -28,20 +29,24 @@ import w "./world"
 Shaders :: enum {
 	G_Basic,
 	G_Chunk,
+	G_Outline,
+	G_Line,
 }
 
 Vertex :: struct {
 	pos, color: u.Vec3,
 }
 
+// TODO: make outline renderer with instanced data so: pos, size and color (separate buffer, resize as needed with grow/shrink factor)
+
 App :: struct {
-	shaders:        gfx.Shader_Session(Shaders),
+	shaders:        gfx.Shader_Session,
 	window:         struct {
 		#subtype handle: ^sdl.Window,
 		size:            u.Vec2i,
 	},
 	graphics:       gfx.Gfx,
-	shader_watcher: u.File_Watcher(gfx.Shader_Variant, gfx.Shader_Session(Shaders)),
+	shader_watcher: u.File_Watcher(gfx.Shader_Variant, gfx.Shader_Session),
 	camera:         struct {
 		using camera: u.Camera,
 		mouse_locked: bool,
@@ -57,8 +62,19 @@ App :: struct {
 		vertices: gpu.slice_t(Vertex),
 		indices:  gpu.slice_t(u32),
 	},
+	outline:        struct {
+		vertices:   gpu.slice_t(u.Vec3),
+		size:       f32,
+		line_width: f32,
+		line_color: u.Vec3,
+	},
+	raycast:        struct {
+		rh:  w.Ray_Hit,
+		hit: bool,
+	},
 	world:          w.World,
-	renderer:       r.Renderer,
+	chunk_renderer: r.Chunk_Renderer,
+	debug_renderer: r.Debug_Renderer,
 	thread_pool:    thread.Pool,
 	app_stats:      s.App_Stats,
 	color_palette:  gpu.slice_t(u.Vec3),
@@ -77,8 +93,8 @@ app_init :: proc() -> bool {
 	w.world_init(&ga.world)
 	g := w.worldgen_default(u32(time.read_cycle_counter()))
 	// g := w.worldgen_default(1337)
-	WORLD_SIZE :: 12
-	DEPTH :: 1
+	WORLD_SIZE :: 0
+	DEPTH :: 0
 	w.worldgen_area(
 		g,
 		&ga.world,
@@ -107,13 +123,16 @@ app_init :: proc() -> bool {
 		return false
 	}
 
-	if !gfx.shaders_init("shaders", Shaders, &ga.shaders) {
+	if !gfx.shaders_init("shaders", &ga.shaders) {
 		log.errorf("failed to initialize shader session")
 		return false
 	}
 
-	gfx.shaders_register_graphics(&ga.shaders, .G_Basic, "shader.nosl", "sample")
-	gfx.shaders_register_graphics(&ga.shaders, .G_Chunk, "chunk_shader.nosl", "pip")
+	gfx.shaders_register_graphics(&ga.shaders, "basic", "shader.nosl", "sample")
+	gfx.shaders_register_graphics(&ga.shaders, "outline", "outline.nosl", "pip")
+
+	r.chunk_renderer_init(&ga.chunk_renderer, &ga.shaders, ga.graphics.frame.semaphore)
+	r.debug_renderer_init(&ga.debug_renderer, &ga.shaders, ga.graphics.frame.semaphore)
 
 	gfx.shaders_compile_all(&ga.shaders) or_return
 
@@ -152,19 +171,46 @@ app_init :: proc() -> bool {
 	    // Bottom
 	    4, 5, 1, 1, 0, 4
 	}
+
+	line_mesh_vertices := []u.Vec3{
+		// Bottom square
+	    {0, 0, 0}, { 1, 0, 0},
+	    { 1, 0, 0}, { 1,  1, 0},
+	    { 1,  1, 0}, {0,  1, 0},
+	    {0,  1, 0}, {0, 0, 0},
+
+	    // Top square
+	    {0, 0,  1}, { 1, 0,  1},
+	    { 1, 0,  1}, { 1,  1,  1},
+	    { 1,  1,  1}, {0,  1,  1},
+	    {0,  1,  1}, {0, 0,  1},
+
+	    // Vertical edges
+	    {0, 0, 0}, {0, 0,  1},
+	    { 1, 0, 0}, { 1, 0,  1},
+	    { 1,  1, 0}, { 1,  1,  1},
+	    {0,  1, 0}, {0,  1,  1}
+	}
 	// odinfmt: enable
+
 
 	verts_staging := gpu.arena_alloc(&arena, Vertex, len(vertices))
 	indices_staging := gpu.arena_alloc(&arena, u32, len(indices))
 	copy(verts_staging.cpu, vertices)
 	copy(indices_staging.cpu, indices)
 
+	line_verts_staging := gpu.arena_alloc(&arena, u.Vec3, len(line_mesh_vertices))
+	copy(line_verts_staging.cpu, line_mesh_vertices)
+
 	ga.cube.vertices = gpu.mem_alloc(Vertex, len(vertices), .GPU)
 	ga.cube.indices = gpu.mem_alloc(u32, len(indices), .GPU)
+
+	ga.outline.vertices = gpu.mem_alloc(u.Vec3, len(line_mesh_vertices), .GPU)
 
 	upload_cmd_buf := gpu.commands_begin(.Main)
 	gpu.cmd_mem_copy(upload_cmd_buf, ga.cube.vertices, verts_staging)
 	gpu.cmd_mem_copy(upload_cmd_buf, ga.cube.indices, indices_staging)
+	gpu.cmd_mem_copy(upload_cmd_buf, ga.outline.vertices, line_verts_staging)
 	gpu.cmd_barrier(upload_cmd_buf, .Transfer, .All, {})
 	gpu.queue_submit(.Main, {upload_cmd_buf})
 
@@ -182,14 +228,17 @@ app_init :: proc() -> bool {
 	ui.ui_init(&ga.window, &ga.desc_pool, &ga.graphics.frame.semaphore, &ga.graphics.frame.next)
 
 	// w.chunk_set_voxel(chunk, 0, true)
-	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, 0), true, .Sand)
+	w.chunk_fill(w.world_get_or_create_chunk(&ga.world, 0), true, .Sand)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {0, 1, 0}), true, .Sand)
 	// w.chunk_fill(w.world_get_or_create_chunk(&ga.world, {1, 0, 0}), true, .Sand)
-	r.renderer_init(&ga.renderer, ga.graphics.frame.semaphore)
 
 	ga.color_palette = w.upload_colors(&arena)
 
 	m.chunk_mesher_init(&ga.chunk_mesher)
+
+	// ga.outline.selected_pos = {0, 31, 0}
+	ga.outline.line_width = 1
+	ga.outline.line_color = 1
 
 	return true
 }
@@ -205,8 +254,10 @@ app_deinit :: proc() {
 	gpu.texture_free_and_destroy(ga.depth.tex)
 	gpu.mem_free(ga.cube.vertices)
 	gpu.mem_free(ga.cube.indices)
+	gpu.mem_free(ga.outline.vertices)
 
-	r.renderer_deinit(&ga.renderer)
+	r.debug_renderer_deinit(&ga.debug_renderer)
+	r.chunk_renderer_deinit(&ga.chunk_renderer)
 
 	ui.ui_deinit()
 	gpu.descriptor_pool_destroy(&ga.desc_pool)
@@ -237,18 +288,6 @@ app_frame :: proc(dt: f32) -> bool {
 		return true
 	}
 
-	w.world_cull_empty(&ga.world)
-	m.chunk_mesher_update(&ga.chunk_mesher, &ga.world, cast(u.Vec3i)ga.camera.pos)
-	meshed_chunks := m.chunk_mesher_drain(&ga.chunk_mesher, &ga.world)
-
-	r.renderer_update(&ga.renderer, meshed_chunks)
-	r.renderer_upload(
-		&ga.renderer,
-		&gfx.gfx_get_frame_data(&ga.graphics).arena,
-		ga.graphics.frame.next,
-	)
-	if ga.graphics.frame.next % 4 == 0 do r.renderer_remove_missing(&ga.renderer, &ga.world, ga.graphics.frame.next)
-
 	if ga.camera.mouse_locked {
 		keys := sdl.GetKeyboardState(nil)
 		dir: u.Vec3
@@ -265,6 +304,17 @@ app_frame :: proc(dt: f32) -> bool {
 	if update_frustum {
 		u.camera_update_frustum(&ga.camera, vp)
 		ga.camera.block_pos = ga.camera.pos
+	}
+
+	// raycast for outline
+	if rh, hit := w.ray_cast(&ga.world, {origin = ga.camera.pos, dir = ga.camera.front}, 1e3);
+	   hit {
+		ga.raycast = {
+			rh  = rh,
+			hit = true,
+		}
+	} else {
+		ga.raycast.hit = false
 	}
 
 	u.file_watcher_update(&ga.shader_watcher)
@@ -291,8 +341,13 @@ app_frame :: proc(dt: f32) -> bool {
 	@(static) selected_brush_shape := Brush_Shape.Sphere
 	@(static) selected_voxel_type := w.Voxel_Type.Sand
 
-	pos := cast(u.Vec3i)ga.camera.pos
-	if radius != 0 {
+	// pos := cast(u.Vec3i)ga.camera.pos
+	BRUSH_TIME :: 0.05
+	@(static) timer := f32(BRUSH_TIME)
+	timer -= dt
+	if radius != 0 && ga.raycast.hit && mouse_down(.LEFT if erode else .RIGHT) && timer <= 0 {
+		timer = BRUSH_TIME
+		pos := ga.raycast.rh.pos + ga.raycast.rh.normal
 		switch selected_brush_shape {
 		case .Box:
 			w.world_brush(
@@ -329,10 +384,11 @@ app_frame :: proc(dt: f32) -> bool {
 
 				s.stats_draw(
 					{
-						render_stats = ga.renderer.stats,
+						chunk_render_stats = ga.chunk_renderer.stats,
 						app = ga.app_stats,
 						cm_stats = {},
 						world_stats = ga.world.stats,
+						debug_render_stats = ga.debug_renderer.stats,
 					},
 				)
 			}
@@ -358,12 +414,106 @@ app_frame :: proc(dt: f32) -> bool {
 					ui.combobox("Voxel type", &selected_voxel_type)
 				}
 			}
+
+			if im.BeginTabItem("Outline") {
+				defer im.EndTabItem()
+				im.SliderFloat("Line width", &ga.outline.line_width, 1, 5)
+				im.ColorEdit3("Line color", &ga.outline.line_color)
+				im.Text("Hit a voxel: %b", ga.raycast.hit)
+			}
 		}
 		im.EndTabBar()
 
 	}
 	im.End()
+
+	draw_list := im.GetBackgroundDrawList()
+
+	crosshair: {
+		center := cast(u.Vec2)ga.window.size / 2
+		SIZE :: 10
+		THICKNESS :: 2
+		color := im.GetColorU32ImVec4(1)
+		im.DrawList_AddLine(
+			draw_list,
+			{center.x - SIZE, center.y},
+			{center.x + SIZE, center.y},
+			color,
+			THICKNESS,
+		)
+
+		im.DrawList_AddLine(
+			draw_list,
+			{center.x, center.y - SIZE},
+			{center.x, center.y + SIZE},
+			color,
+			THICKNESS,
+		)
+	}
+
+	gizmo: {
+		origin := u.Vec2{f32(ga.window.size.x) - 60, 60}
+		length := f32(40)
+
+		rot := ln.Matrix3f32(u.camera_get_view_matrix(ga.camera))
+		axes := [3]u.Vec3{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
+		axes_labels := [3]cstring{"x", "y", "z"}
+		for &ax in axes do ax = rot * ax
+		colors := [3]u32 {
+			im.GetColorU32ImVec4({255, 0, 0, 255}),
+			im.GetColorU32ImVec4({0, 255, 0, 255}),
+			im.GetColorU32ImVec4({0, 0, 255, 255}),
+		}
+
+		for ax, i in axes {
+			endpoint := u.Vec2{origin.x + ax.x * length, origin.y - ax.y * length}
+			im.DrawList_AddLine(draw_list, origin, endpoint, colors[i], 3)
+			circle_c := endpoint + {ax.x * 10, -ax.y * 10}
+			im.DrawList_AddCircle(draw_list, circle_c, 10, colors[i])
+			im.DrawList_AddText(
+				draw_list,
+				circle_c - im.CalcTextSize(axes_labels[i]) / 2,
+				im.GetColorU32(.Text),
+				axes_labels[i],
+			)
+		}
+	}
 	ui.ui_end_frame()
+	outline: {
+		if !ga.raycast.hit do break outline
+		pos := cast(u.Vec3)ga.raycast.rh.pos
+		r.debug_renderer_draw_box(&ga.debug_renderer, pos, pos + 1)
+	}
+
+	chunk_outlines: {
+		// s, ok := gfx.shaders_get(ga.shaders, "outline", gfx.Shader_Graphics)
+		// if !ok || s.state != .Compiled {
+		// 	log.warnf("Outline shader is not compiled/is invalid")
+		// 	break chunk_outlines
+		// }
+		// gpu.cmd_set_shaders(f.cmd_buf, s.gpu_shaders[.Vertex], s.gpu_shaders[.Fragment])
+
+		// for coord in ga.world.chunks do draw_outline(f.cmd_buf, f_arena, depth_state, cast(u.Vec3)w.chunk_to_world(coord), flat_vp, ga.outline.line_width, ga.outline.line_color, w.CHUNK_SIZE)
+		for coord in ga.world.chunks {
+			chunk_pos := cast(u.Vec3)w.chunk_to_world(coord)
+			r.debug_renderer_draw_box(&ga.debug_renderer, chunk_pos, chunk_pos + w.CHUNK_SIZE)
+		}
+	}
+
+
+	// r.debug_renderer_draw_box(&ga.debug_renderer, 0, 64)
+
+	w.world_cull_empty(&ga.world)
+	m.chunk_mesher_update(&ga.chunk_mesher, &ga.world, cast(u.Vec3i)ga.camera.pos)
+	meshed_chunks := m.chunk_mesher_drain(&ga.chunk_mesher, &ga.world)
+
+	f_arena := &gfx.gfx_get_frame_data(&ga.graphics).arena
+
+	r.chunk_renderer_update(&ga.chunk_renderer, meshed_chunks)
+	r.chunk_renderer_upload(&ga.chunk_renderer, f_arena, ga.graphics.frame.next)
+	if ga.graphics.frame.next % 4 == 0 do r.chunk_renderer_remove_missing(&ga.chunk_renderer, &ga.world, ga.graphics.frame.next)
+
+	r.debug_renderer_update(&ga.debug_renderer, f_arena, ga.graphics.frame.next)
 
 	f, ok := gfx.gfx_frame_begin(&ga.graphics)
 	if !ok do return true
@@ -381,10 +531,15 @@ app_frame :: proc(dt: f32) -> bool {
 			depth_attachment = {texture = ga.depth.tex, clear_color = 1.0},
 		},
 	)
-	gpu.cmd_set_depth_state(f.cmd_buf, {mode = {.Read, .Write}, compare = .Less})
+	depth_state := gpu.Depth_State {
+		mode    = {.Read, .Write},
+		compare = .Less,
+	}
+	gpu.cmd_set_depth_state(f.cmd_buf, depth_state)
 
+	flat_vp := ln.matrix_flatten(vp)
 	cube: {
-		s, ok := gfx.shaders_get(ga.shaders, .G_Basic, gfx.Shader_Graphics)
+		s, ok := gfx.shaders_get(ga.shaders, "basic", gfx.Shader_Graphics)
 		if !ok || s.state != .Compiled {
 			log.warnf("Shader is not compiled/is invalid")
 			break cube
@@ -396,36 +551,34 @@ app_frame :: proc(dt: f32) -> bool {
 			vp:    [16]f32,
 			pos:   [3]f32,
 		}
-		data := gpu.arena_alloc(&f.data.arena, Data)
+		data := gpu.arena_alloc(f_arena, Data)
 		data.cpu^ = {
-			verts = ga.cube.vertices.gpu.ptr,
-			vp    = ln.matrix_flatten(vp),
+			verts = ga.cube.vertices.ptr,
+			vp    = flat_vp,
 			pos   = ga.camera.block_pos,
 		}
 		gpu.cmd_draw_indexed(f.cmd_buf, data, {}, ga.cube.indices)
 	}
 
 	renderer: {
-		s, ok := gfx.shaders_get(ga.shaders, .G_Chunk, gfx.Shader_Graphics)
-		if !ok || s.state != .Compiled {
-			log.warnf("Chunk shader is not compiled/is invalid")
-			break renderer
-		}
-
-		gpu.cmd_set_raster_state(
+		r.chunk_renderer_draw(
+			&ga.chunk_renderer,
 			f.cmd_buf,
-			{cull_mode = .Cull_CW, topology = .Triangle_Strip, polygon_mode = selected_draw_mode},
-		)
-		gpu.cmd_set_shaders(f.cmd_buf, s.gpu_shaders[.Vertex], s.gpu_shaders[.Fragment])
-		r.renderer_draw(
-			&ga.renderer,
-			f.cmd_buf,
-			&f.data.arena,
+			f_arena,
 			&ga.world,
 			ga.camera,
 			ga.color_palette,
 		)
 	}
+
+	r.debug_renderer_draw(
+		&ga.debug_renderer,
+		f.cmd_buf,
+		f_arena,
+		depth_state,
+		flat_vp,
+		ga.camera.pos,
+	)
 
 	ui.ui_draw(f.cmd_buf, &ga.desc_pool, im_draw_data)
 	gpu.cmd_end_render_pass(f.cmd_buf)
@@ -436,14 +589,15 @@ app_frame :: proc(dt: f32) -> bool {
 
 lock_mouse :: proc() {
 	ga.camera.mouse_locked = true
+	im.GetIO().ConfigFlags += {.NoMouse}
 	sdl.FlushEvent(.MOUSE_MOTION)
 	_ = sdl.SetWindowRelativeMouseMode(ga.window, true)
 	ga.camera.ignore_next = false
-
 }
 
 unlock_mouse :: proc() {
 	ga.camera.mouse_locked = false
+	im.GetIO().ConfigFlags -= {.NoMouse}
 	_ = sdl.SetWindowRelativeMouseMode(ga.window, false)
 	sdl.FlushEvent(.MOUSE_MOTION)
 }
@@ -457,8 +611,17 @@ handle_window_events :: proc(win: ^sdl.Window) -> (proceed: bool) {
 		case .QUIT:
 			proceed = false
 		case .MOUSE_BUTTON_DOWN:
-			if ev.button.button & u8(sdl.MouseButtonFlag.LEFT) == 0 && !ui.ui_wants_mouse() {
+			button := sdl.MouseButtonFlag(ev.button.button - 1)
+			if button == .LEFT && !ui.ui_wants_mouse() {
 				lock_mouse()
+			}
+			if ga.raycast.hit && !ui.ui_wants_mouse() {
+				#partial switch button {
+				case .LEFT:
+					w.world_set_voxel(&ga.world, ga.raycast.rh.pos, false)
+				case .RIGHT:
+					w.world_set_voxel(&ga.world, ga.raycast.rh.pos + ga.raycast.rh.normal, true)
+				}
 			}
 		case .MOUSE_MOTION:
 			if !ga.camera.mouse_locked do break
@@ -488,19 +651,26 @@ get_mouse_pos :: proc() -> (x, y: f32) {
 	return
 }
 
+// @(private = "file")
+// mouse_left_pressed :: proc() -> bool {
+// 	return .LEFT in sdl.GetMouseState(nil, nil) && !ui.ui_wants_mouse()
+// }
+
+@(private = "file")
+mouse_down :: proc(mb: sdl.MouseButtonFlag) -> bool {
+	return mb in sdl.GetMouseState(nil, nil) && !ui.ui_wants_mouse()
+}
+
 @(private = "file")
 add_shader_watcher :: proc() {
-	for &shader in ga.shaders.shaders {
+	for _, &shader in ga.shaders.shaders {
 		base := gfx.shader_get_base(&shader)
 		if base == nil do continue
 		u.file_watcher_add_entry(&ga.shader_watcher, {
 			entry = &shader,
 			path = base.abs_path,
 			udata = ga.shaders,
-			update_proc = proc(
-				e: ^gfx.Shader_Variant,
-				session: gfx.Shader_Session(Shaders),
-			) -> bool {
+			update_proc = proc(e: ^gfx.Shader_Variant, session: gfx.Shader_Session) -> bool {
 				return gfx.shaders_reload(session, e)
 			},
 		})

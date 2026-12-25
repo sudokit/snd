@@ -1,0 +1,38 @@
+COLOR :: #inout(f32x4, 0)
+
+Line :: struct {
+	start_end: [2]f32x3,
+	color: f32x3,
+}
+
+Data :: struct {
+	vp: f32x4x4,
+	cam_pos: f32x3,
+	line_width: f32,
+	lines: [^]Line,
+}
+
+VS_Out :: struct {
+	pos: f32x4 | SV_Position,
+	color: f32x4 | COLOR,
+}
+
+vert :: proc "vertex" (vid: u32 | SV_Vertex, inst: u32 | SV_Instance, data: ^Data | SV_Data) -> (out: VS_Out) {
+	GROW :: 0.0024
+	line := data.lines[inst]
+	pos := line.start_end[vid]
+	pos += (data.cam_pos - pos) * GROW
+	out.pos = data.vp * f32x4(pos, 1)
+	out.color = f32x4(line.color, 1)
+	return out
+}
+
+frag :: proc "fragment" (input: VS_Out) -> (out: f32x4 | SV_Target) {
+	out = input.color
+	return
+}
+
+pip :: pipeline {
+	vertex = vert,
+	fragment = frag,
+}
